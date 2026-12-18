@@ -345,7 +345,6 @@ DISTRICTS_UNIVERSITIES = {
         "Министерство юстиции Российской Федерации",
         "ФГБОУ ВО «Удмуртский государственный университет»",
         "ФГБОУ ВО «Удмуртский государственный аграрный университет»",
-        "Министерство юстиции Российской Федерации",
         "Ижевский институт (филиал) ВГУЮ (РПА Минюста России)",
         "ФГБОУ ВО «Ижевский государственный технический университет имени М.Т. Калашникова»",
         "БПОУ УР «Ижевский автотранспортный техникум»",
@@ -362,12 +361,8 @@ DISTRICTS_UNIVERSITIES = {
         "БПОУ УР «Глазовский технический колледж»",
         "БПОУ УР «Глазовский политехнический колледж»",
         "Глазовский инженерно-экономический институт(филиал) ФГБОУ ВО «ИжГТУ имени М.Т. Калашникова»",
-        "Глазовский инженерно-экономический институт(филиал) ФГБОУ ВО «ИжГТУ имени М.Т. Калашникова»",
-        "Глазовский инженерно-экономический институт(филиал) ФГБОУ ВО «ИжГТУ имени М.Т. Калашникова»",
         "Республиканский медицинский колледж имени Героя Советского Союза Ф.А. Пушиной, Глазовский филиал",
-        "ФГБОУ ВО «Глазовский государственный инженерно-педагогический университет имени В. Г. Корененко»",
         "ФГБОУ ВО «Глазовский государственный инженерно-педагогический университет имени В. Г. Короленко»",
-        "ФГБОУ ВО «Глазовский государственный инженерно-педагогический университет имени В. Г. Корененко»",
     ],
     "Можга": [
         "БПОУ УР «Ижевский промышленно-экономический колледж» в г. Можга",
@@ -401,10 +396,6 @@ DISTRICTS_UNIVERSITIES = {
     "Камбарка": [
         "ФГБОУ ВО «Ижевский государственный технический университет имени М.Т. Калашникова» Камбарский филиал",
         "Камбарский Машиностроительный Колледж (филиал)",
-        "Камбарский филиал ФГБОУ ВО «Ижевский государственный технический университет имени М.Т. Калашникова»Глазовский инженерно-экономический институт(филиал) ФГБОУ ВО «ИжГТУ имени М.Т. Калашникова»",
-        "ФГБОУ ВО «Ижевский государственный технический университет имени М.Т. Калашникова» Камбарский филиалГлазовский инженерно-экономический институт(филиал) ФГБОУ ВО «ИжГТУ имени М.Т. Калашникова»",
-        "ФГБОУ ВО «Ижевский государственный технический университет имени М.Т. Калашникова» Камбарский филиалГлазовский инженерно-экономический институт(филиал) ФГБОУ ВО «ИжГТУ имени М.Т. Калашникова»",
-        "Камбарский филиал ФГБОУ ВО «Ижевский государственный технический университет имени М.Т. Калашникова»",
     ],
     "Ува": [
         "БПОУ УР «Увинский профессиональный колледж»",
@@ -731,25 +722,77 @@ async def api_get_upload_url(session, upload_type="file"):
         return json.loads(resp_text)  # ожидаем {"url": "...", "token": "..."}
 
 
+def build_upload_ssl_context():
+    """Контекст для загрузки файлов: certifi + full_certs.pem (русские корни).
+
+    API platform-api2.max.ru подписан русской цепочкой (файл full_certs.pem),
+    а хост загрузки fu.oneme.ru — обычным публичным УЦ, корни которого есть
+    в certifi. Поэтому для загрузки объединяем оба источника.
+    """
+    ctx = ssl.create_default_context()
+    try:
+        ctx.load_verify_locations(cafile=certifi.where())
+    except Exception as e:
+        log.warning("certifi не загружен: %s", e)
+
+    certs_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "full_certs.pem")
+    if os.path.exists(certs_path):
+        try:
+            ctx.load_verify_locations(cafile=certs_path)
+        except Exception as e:
+            log.warning("full_certs.pem не загружен: %s", e)
+    else:
+        log.warning("full_certs.pem не найден — пойдём только на корнях certifi")
+
+    return ctx
+
+
 async def api_upload_file(session, file_path, filename):
-    """Шаг 2: заливаем файл на полученный URL и забираем токен."""
+    """Шаг 2: заливаем файл на полученный URL и забираем токен.
+
+    Загрузка идёт на отдельный хост (fu.oneme.ru), поэтому используем
+    собственную сессию с объединённым набором корневых сертификатов.
+    """
     info = await api_get_upload_url(session, "file")
     upload_url = info.get("url")
     if not upload_url:
         raise Exception(f"В ответе /uploads нет url: {info}")
 
-    with open(file_path, "rb") as f:
-        data = aiohttp.FormData()
-        data.add_field("data", f, filename=filename,
-                       content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-        async with session.post(upload_url, data=data) as resp:
-            body = await resp.text()
-            if resp.status not in (200, 201):
-                raise Exception(f"Загрузка файла -> {resp.status}: {body}")
-            try:
-                result = json.loads(body)
-            except Exception:
-                result = {}
+    result = {}
+    body = ""
+    connector = aiohttp.TCPConnector(ssl=build_upload_ssl_context())
+    try:
+        async with aiohttp.ClientSession(connector=connector) as up_session:
+            with open(file_path, "rb") as f:
+                data = aiohttp.FormData()
+                data.add_field("data", f, filename=filename,
+                               content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                async with up_session.post(upload_url, data=data) as resp:
+                    body = await resp.text()
+                    if resp.status not in (200, 201):
+                        raise Exception(f"Загрузка файла -> {resp.status}: {body}")
+                    try:
+                        result = json.loads(body)
+                    except Exception:
+                        result = {}
+    except aiohttp.ClientSSLError:
+        # Страховка: если цепочка всё же не собралась — повторяем без проверки
+        # сертификата, только для этого хоста загрузки.
+        log.warning("SSL-проверка хоста загрузки не прошла, повторяю без проверки")
+        conn_no_ssl = aiohttp.TCPConnector(ssl=False)
+        async with aiohttp.ClientSession(connector=conn_no_ssl) as up_session:
+            with open(file_path, "rb") as f:
+                data = aiohttp.FormData()
+                data.add_field("data", f, filename=filename,
+                               content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                async with up_session.post(upload_url, data=data) as resp:
+                    body = await resp.text()
+                    if resp.status not in (200, 201):
+                        raise Exception(f"Загрузка файла -> {resp.status}: {body}")
+                    try:
+                        result = json.loads(body)
+                    except Exception:
+                        result = {}
 
     token = result.get("token") or info.get("token")
     if not token:
@@ -1089,8 +1132,7 @@ async def export_to_max(session, chat_id, today_only=False, user_id=None):
         else:
             file_title = "Выгрузка анкет.xlsx"
 
-        result_token = await api_upload_file(session, fname, file_title)
-        file_token = result_token
+        file_token = await api_upload_file(session, fname, file_title)
         attachments = [{"type": "file", "payload": {"token": file_token}}]
 
         sheet_list = []
@@ -1394,7 +1436,6 @@ async def process_unread_on_startup(session, old_updates, bot_user_id):
         log.info("Старых обновлений нет.")
         return
 
-    # Группируем по chat_id, берём последнее сообщение от пользователя из старых апдейтов
     chat_last_msg = {}  # chat_id -> (text, user_id_for_send)
 
     for update in old_updates:
@@ -1462,7 +1503,6 @@ async def process_unread_on_startup(session, old_updates, bot_user_id):
                     skipped += 1
                     continue
 
-        # Если не удалось получить историю или последнее сообщение от пользователя — обрабатываем
         log.info("Чат %s: последнее сообщение от пользователя — обрабатываю", target)
         db_id = to_db_id(target)
         try:
