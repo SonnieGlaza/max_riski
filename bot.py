@@ -15,6 +15,13 @@ import time
 import difflib
 import tempfile
 from datetime import datetime, date, timedelta
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.properties import PageSetupProperties
+
+logging.basicConfig(level=logging.DEBUG, format="%(asctime)s [MAX] %(levelname)s %(message)s")
+log = logging.getLogger("max_bot")
 
 try:
     import work_import
@@ -22,8 +29,6 @@ except ImportError:
     work_import = None
     log.warning("work_import.py не найден: /работа отключена")
 
-logging.basicConfig(level=logging.DEBUG, format="%(asctime)s [MAX] %(levelname)s %(message)s")
-log = logging.getLogger("max_bot")
 
 # ================= НАСТРОЙКИ =================
 MAX_TOKEN = os.getenv("MAX_TOKEN", "")
@@ -475,6 +480,8 @@ MESSAGES = {
     "invalid_multi": "Пожалуйста, укажите номера вариантов через запятую (например: 1, 3, 5). Проверьте, что номера от 1 до {}.",
     "no_data": "Пока нет собранных анкет для выгрузки.",
     "no_data_today": "Сегодня пока нет новых анкет для выгрузки.",
+    "no_data_report": "Пока нет собранных анкет для отчёта.",
+    "no_data_report_today": "Сегодня пока нет новых анкет для отчёта.",
     "admin_only": "Эта команда доступна только администраторам.",
     "finished": (
         "✅ Спасибо! Анкета заполнена.\n\n"
@@ -1567,6 +1574,861 @@ async def export_to_max(session, chat_id, today_only=False, user_id=None,
         if os.path.exists(fname):
             os.remove(fname)
 
+def _normalize_institution_name(name):
+    """Привести название заведения к сравнимому виду.
+
+    В анкетах встречаются лишние пробелы, «ё/е», «им.» вместо «имени»,
+    другие кавычки и точки, а также слипшиеся названия («филиалГлазовский»),
+    поэтому сравниваем нормализованные строки.
+    """
+    text = str(name or "").replace("ё", "е").replace("Ё", "Е")
+    # Слипшиеся названия: «филиалГлазовский» -> «филиал Глазовский».
+    text = re.sub(r"(?<=[а-яеА-ЯЕa-zA-Z])(?=[А-ЯЁA-Z])", " ", text)
+    text = text.casefold()
+    text = text.replace("им.", "имени")
+    text = re.sub(r"[«»\"'()\.,;:!?]", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+INSTITUTION_ALIASES = {
+    (
+        "Камбарский машиностроительный колледж. Филиал Ижевского государственного "
+        "технического университета им. М.Т. Калашникова."
+    ): "ФГБОУ ВО «Ижевский государственный технический университет имени М.Т. Калашникова» Камбарский филиал",
+    "Камбарский машиностроительный колледж": "Камбарский Машиностроительный Колледж (филиал)",
+    "Камбарский филиал ИжГТУ имени М.Т. Калашникова": (
+        "ФГБОУ ВО «Ижевский государственный технический университет имени М.Т. Калашникова» "
+        "Камбарский филиал"
+    ),
+    # Слипшееся название из старых анкет: Камбарский филиал + Глазовский институт.
+    (
+        "ФГБОУ ВО «Ижевский государственный технический университет имени М.Т. Калашникова» "
+        "Камбарский филиалГлазовский инженерно-экономический институт(филиал) ФГБОУ ВО "
+        "«ИжГТУ имени М.Т. Калашникова»"
+    ): "ФГБОУ ВО «Ижевский государственный технический университет имени М.Т. Калашникова» Камбарский филиал",
+}
+
+INSTITUTION_ALIASES_NORMALIZED = {
+    _normalize_institution_name(alias): target for alias, target in INSTITUTION_ALIASES.items()
+}
+
+def _is_yes(value):
+    """Ответ анкеты начинается с «да» (выпускной курс, призыв, отпуск по уходу)."""
+    return str(value or "").strip().casefold().startswith("да")
+
+def _has_special_circumstances(row):
+    """Призыв на военную службу или уход за ребёнком."""
+    return any(_is_yes(row.get(field)) for field in ("military", "maternity"))
+
+COURSE_LABELS = ("1 курс", "2 курс", "3 курс", "4 курс", "5 курс", "Курс не указан")
+
+def _course_label(row):
+    """Нормализовать курс из анкеты: «1 курс» … «5 курс» или «Курс не указан»."""
+    raw = str(row.get("course") or "").strip()
+    match = re.search(r"[1-5]", raw)
+    if match:
+        return COURSE_LABELS[int(match.group()) - 1]
+    return COURSE_LABELS[-1]
+
+def _present_course_labels(rows):
+    """Только те курсы, по которым есть хотя бы одна анкета."""
+    present = {_course_label(row) for row in rows}
+    return [label for label in COURSE_LABELS if label in present]
+
+def _course_counts(rows, labels=None):
+    """Сколько анкет пришло с каждого курса (по умолчанию — все COURSE_LABELS)."""
+    if labels is None:
+        labels = COURSE_LABELS
+    labels = list(labels)
+    counts = {label: 0 for label in labels}
+    for row in rows:
+        label = _course_label(row)
+        if label in counts:
+            counts[label] += 1
+    return [counts[label] for label in labels]
+
+REPORT_TITLE = "Оценка риска нетрудоустройства (уч. год 2026-2027)"
+
+REPORT_FORM_SHEET = "Лист1"
+
+REPORT_SUMMARY_SHEET = "Сводка"
+
+REPORT_HEADER_ROWS = 5
+
+REPORT_RISK_THRESHOLD = 5
+
+REPORT_EMPTY_MARKER = "х"
+
+REPORT_EMPTY_FILL_COLOR = "D9D9D9"
+
+REPORT_FORM_HEADERS = {
+    "A1": "Место на-хождение",
+    "B1": "Наименование учебного заведения",
+    "C1": (
+        "Количество студентов ПОО, в отношении которых проведена оценка "
+        "риска нетрудоустройства, чел."
+    ),
+    "C2": "Всего",
+    "D2": "из них",
+    "D3": "студентов выпускных курсов",
+    "E1": "Число студентов ПОО, находящихся под риском нетрудоустройства, чел.",
+    "E2": "Всего",
+    "F2": "из них",
+    "F3": (
+        "студентов, призывающихся на военную службу или собирающихся "
+        "осуществлять уход за ребенком"
+    ),
+    "G3": "студентов выпускных курсов",
+    "H3": "из них",
+    "H4": (
+        "студентов, призывающихся на военную службу или собирающихся "
+        "осуществлять уход за ребенком"
+    ),
+    "I1": (
+        "Количество студентов ОО ВО, в отношении которых проведена оценка "
+        "риска нетрудоустройства, чел."
+    ),
+    "I2": "Всего",
+    "J2": "из них",
+    "J3": "студентов выпускных курсов",
+    "K1": "Число студентов ОО ВО, находящихся под риском нетрудоустройства, чел.",
+    "K2": "Всего",
+    "L2": "из них",
+    "L3": (
+        "студентов, призывающихся на военную службу или собирающихся "
+        "осуществлять уход за ребенком"
+    ),
+    "M3": "студентов выпускных курсов",
+    "N3": "из них",
+    "N4": (
+        "студентов, призывающихся на военную службу или собирающихся "
+        "осуществлять уход за ребенком"
+    ),
+}
+
+REPORT_FORM_MERGES = (
+    "A1:A4", "B1:B4", "C1:D1", "C2:C4", "D3:D4",
+    "E1:H1", "E2:E4", "F2:H2", "F3:F4", "G3:G4",
+    "I1:J1", "I2:I4", "J3:J4",
+    "K1:N1", "K2:K4", "L2:N2", "L3:L4", "M3:M4",
+)
+
+REPORT_COLUMN_LABELS = (
+    "1", "1а", "2", "2а", "2б", "2в",
+    "3", "3а", "4", "4а", "4б", "4в",
+)
+
+REPORT_FORM_WIDTHS = {
+    "A": 13.4, "B": 38.4, "C": 11.0, "D": 15.7, "E": 11.0, "F": 16.7, "G": 9.7,
+    "H": 16.9, "I": 11.0, "J": 15.4, "K": 11.0, "L": 16.0, "M": 11.1, "N": 19.1,
+}
+
+REPORT_FORM_ROWS = (
+    (
+        "Алнаши", "БПОУ УР «Асановский аграрно-технический техникум»", "СПО",
+        ("БПОУ УР «Асановский аграрно-технический техникум»",),
+    ),
+    (
+        "Воткинск", "БПОУ УР «Воткинский промышленный техникум»", "СПО",
+        ("БПОУ УР «Воткинский промышленный техникум»",),
+    ),
+    (
+        "Воткинск",
+        "БПОУ УР «Воткинский музыкально-педагогический колледж  имени П.И. Чайковского»",
+        "СПО",
+        ("БПОУ УР «Воткинский музыкально-педагогический колледж имени П.И. Чайковского»",),
+    ),
+    (
+        "Воткинск", "БПОУ УР «Воткинский машиностроительный техникум имени В.Г.Садовникова»",
+        "СПО",
+        ("БПОУ УР «Воткинский машиностроительный техникум имени В.Г.Садовникова»",),
+    ),
+    (
+        "Воткинск", "УдГУ филиал в г. Воткинске", "ВО",
+        ("ФГБОУ ВО «Удмуртский государственный университет» филиал в г.Воткинске",),
+    ),
+    ("Воткинск", "ВФ ФГБОУ ВО им. Калашникова филиал в г.Воткинске", "ВО", ()),
+    (
+        "Воткинск", "Воткинский медицинский колледж", "СПО",
+        (
+            "Воткинский филиал АПОУ УР «Республиканский медицинский колледж имени Героя "
+            "Советского Союза Ф.А. Пушиной Министерства здравоохранения Удмуртской Республики»",
+        ),
+    ),
+    (
+        "Глазов", "АПОУ УР «Глазовский аграрно-промышленный техникум»", "СПО",
+        ("АПОУ УР «Глазовский аграрно-промышленный техникум»",),
+    ),
+    (
+        "Глазов", "БПОУ УР «Глазовский технический колледж»", "СПО",
+        ("БПОУ УР «Глазовский технический колледж»",),
+    ),
+    (
+        "Глазов", "БПОУ УР «Глазовский политехнический колледж»", "СПО",
+        ("БПОУ УР «Глазовский политехнический колледж»",),
+    ),
+    (
+        "Глазов", "ГИПУ", "ВО",
+        (
+            "ФГБОУ ВО «Глазовский государственный инженерно-педагогический университет "
+            "имени В.Г. Короленко»",
+            "ФГБОУ ВО «Глазовский государственный инженерно-педагогический университет "
+            "имени В. Г. Короленко»",
+            "ФГБОУ ВО «Глазовский государственный инженерно-педагогический университет "
+            "имени В. Г. Корененко»",
+        ),
+    ),
+    (
+        "Глазов", "Глазовский филиал Республиканского медицинского колледжа", "СПО",
+        (
+            "Республиканский медицинский колледж имени Героя Советского Союза "
+            "Ф.А. Пушиной, Глазовский филиал",
+        ),
+    ),
+    (
+        "Глазов", "ВУЗ «ИжГТУ имени М. Т. Калашникова, филиал»", "ВО",
+        (
+            "Глазовский инженерно-экономический институт(филиал) ФГБОУ ВО «ИжГТУ имени "
+            "М.Т. Калашникова»",
+        ),
+    ),
+    (
+        "Дебесы", "БПОУ «Дебесский политехникум»", "СПО",
+        ("БПОУ «Дебесский политехникум»",),
+    ),
+    (
+        "Игра", "БПОУР «Игринский политехнический техникум»", "СПО",
+        ("БПОУР «Игринский политехнический техникум»",),
+    ),
+    (
+        "Ижевск", "БПОУ УР «Ижевский торгово-экономический техникум»", "СПО",
+        ("БПОУ УР «Ижевский торгово-экономический техникум»",),
+    ),
+    (
+        "Ижевск", "БПОУ УР «Ижевский монтажный техникум»", "СПО",
+        ("БПОУ УР «Ижевский монтажный техникум»",),
+    ),
+    (
+        "Ижевск", "БПОУ «Ижевский агростроительный техникум»", "СПО",
+        ("БПОУ «Ижевский агростроительный техникум»",),
+    ),
+    ("Ижевск", "ЧПОО «Нефтяной техникум»", "СПО", ("ЧПОО «Нефтяной техникум»",)),
+    (
+        "Ижевск", "БПОУ УР «Ижевский политехнический колледж»", "СПО",
+        ("БПОУ УР «Ижевский политехнический колледж»",),
+    ),
+    (
+        "Ижевск", "БПОУ УР «Ижевский промышленно-экономический колледж»", "СПО",
+        ("БПОУ УР «Ижевский промышленно-экономический колледж»",),
+    ),
+    (
+        "Ижевск", "БПОУ УР «Ижевский машиностроительный техникум им. С.Н. Борина»", "СПО",
+        ("БПОУ УР «Ижевский машиностроительный техникум им. С.Н. Борина»",),
+    ),
+    (
+        "Ижевск", "БПОУ УР «Радиомеханический техникум имени В.А. Шутова»", "СПО",
+        ("БПОУ УР «Радиомеханический техникум имени В.А. Шутова»",),
+    ),
+    (
+        "Ижевск", "АПОУ УР «Экономико-технологический колледж»", "СПО",
+        ("АПОУ УР «Экономико-технологический колледж»",),
+    ),
+    (
+        "Ижевск", "АПОУ УР «Топливно-энергетический колледж»", "СПО",
+        ("АПОУ УР «Топливно-энергетический колледж»",),
+    ),
+    (
+        "Ижевск", "БПОУ УР «Ижевский техникум индустрии питания»", "СПО",
+        ("БПОУ УР «Ижевский техникум индустрии питания»",),
+    ),
+    (
+        "Ижевск", "КПОУ УР «Удмуртский республиканский колледж культуры»", "СПО",
+        ("КПОУ УР «Удмуртский республиканский колледж культуры»",),
+    ),
+    (
+        "Ижевск", "АНПОО «Международный Восточно-Европейский колледж»", "СПО",
+        ("АНПОО «Международный Восточно-Европейский колледж»",),
+    ),
+    (
+        "Ижевск",
+        "АПОУ УР «Техникум радиоэлектроники и информационных технологий им. А.В. Воскресенского»",
+        "СПО",
+        (
+            "АПОУ УР «Техникум радиоэлектроники и информационных технологий им. А.В. "
+            "Воскресенского»",
+        ),
+    ),
+    (
+        "Ижевск",
+        "АПОУ УР «Республиканский медицинский колледж имени Героя Советского Союза Ф.А. "
+        "Пушиной Министерства здравоохранения Удмуртской Республики»",
+        "СПО",
+        (
+            "АПОУ УР «Республиканский медицинский колледж имени Героя Советского Союза "
+            "Ф.А. Пушиной Министерства здравоохранения Удмуртской Республики»",
+        ),
+    ),
+    (
+        "Ижевск",
+        "ПОЧУ «Ижевский техникум экономики, управления и права Удмуртпотребсоюза»",
+        "СПО",
+        ("ПОЧУ «Ижевский техникум экономики, управления и права Удмуртпотребсоюза»",),
+    ),
+    (
+        "Ижевск", "АНПОО СПО «Ижевский финансово-юридический колледж»", "СПО",
+        ("АНПОО СПО «Ижевский финансово-юридический колледж»",),
+    ),
+    (
+        "Ижевск", "БПОУ УР «Удмуртский республиканский социально-педагогический колледж»",
+        "СПО",
+        ("БПОУ УР «Удмуртский республиканский социально-педагогический колледж»",),
+    ),
+    (
+        "Ижевск", "АПОУ УР «Строительный техникум»", "СПО",
+        ("АПОУ УР «Строительный техникум»",),
+    ),
+    (
+        "Ижевск", "ФГБОУ ВО «Ижевская государственная медицинский университет»", "ВО",
+        ("ФГБОУ ВО «Ижевская государственная медицинская академия»",),
+    ),
+    (
+        "Ижевск", "КПОУ УР Республиканский музыкальный колледж»", "СПО",
+        ("КПОУ УР «Республиканский музыкальный колледж»",),
+    ),
+    (
+        "Ижевск",
+        "БПОУ УР «Ижевский индустриальный техникум имени Евгения Фёдоровича Драгунова»",
+        "СПО",
+        (
+            "БПОУ УР «Ижевский индустриальный техникум имени Евгения Фёдоровича "
+            "Драгунова»",
+        ),
+    ),
+    (
+        "Ижевск",
+        "Ижевский институт (филиал) Всероссийского государственного университета юстиции "
+        "(РПА Минюста России)",
+        "ВО",
+        (
+            "Ижевский институт (филиал) ВГУЮ (РПА Минюста России)",
+            "Министерство юстиции Российской Федерации",
+        ),
+    ),
+    (
+        "Ижевск", "УдГУ", "ВО",
+        ("ФГБОУ ВО «Удмуртский государственный университет»",),
+    ),
+    (
+        "Ижевск", "УдГАУ", "ВО",
+        ("ФГБОУ ВО «Удмуртский государственный аграрный университет»",),
+    ),
+    (
+        "Ижевск", "ИжГТУ", "ВО",
+        (
+            "ФГБОУ ВО «Ижевский государственный технический университет имени М.Т. "
+            "Калашникова»",
+        ),
+    ),
+    (
+        "Ижевск", "БПОУ УР «Ижевский автотранспортный техникум»", "СПО",
+        ("БПОУ УР «Ижевский автотранспортный техникум»",),
+    ),
+    (
+        "Ижевск", "ФГБОУ ВО «Приволжский государственный университет путей сообщения»", "ВО",
+        ("ФГБОУ ВО «Приволжский государственный университет путей сообщения»",),
+    ),
+    (
+        "Камбарка",
+        "Камбарский машиностроительный колледж. Филиал Ижевского государственного "
+        "технического университета им. М.Т. Калашникова.",
+        "СПО",
+        (
+            "Камбарский Машиностроительный Колледж (филиал)",
+            "Камбарский машиностроительный колледж. Филиал Ижевского государственного "
+            "технического университета им. М.Т. Калашникова.",
+            "Камбарский филиал ФГБОУ ВО «Ижевский государственный технический университет "
+            "имени М.Т. Калашникова»",
+            "ФГБОУ ВО «Ижевский государственный технический университет имени М.Т. "
+            "Калашникова» Камбарский филиал",
+            "Камбарский филиал ФГБОУ ВО «Ижевский государственный технический университет "
+            "имени М.Т. Калашникова»Глазовский инженерно-экономический институт(филиал) "
+            "ФГБОУ ВО «ИжГТУ имени М.Т. Калашникова»",
+        ),
+    ),
+    (
+        "Кез", 'БПОУ УР "Дебесский политехникум"', "СПО",
+        ("Филиал БПОУ УР «Дебесский политехникум» п. Кез",),
+    ),
+    (
+        "Можга", "БПОУ УР «Ижевский промышленно-экономический колледж» в г.Можга", "СПО",
+        (
+            "Филиал АПОУ УР Ижевский промышленно-экономический колледж в г.Можга",
+            "БПОУ УР «Ижевский промышленно-экономический колледж» в г. Можга",
+        ),
+    ),
+    (
+        "Можга", "БПОУ УР «Можгинский педагогический колледж имени Т.К. Борисова»", "СПО",
+        ("БПОУ УР «Можгинский педагогический колледж имени Т.К. Борисова»",),
+    ),
+    (
+        "Можга", "БПОУ УР «Можгинский агропромышленный колледж»", "СПО",
+        ("БПОУ УР «Можгинский агропромышленный колледж»",),
+    ),
+    (
+        "Можга", "Можгинский филиал Республиканского медицинского колледжа", "СПО",
+        (
+            "Можгинский филиал АПОУ УР Республиканский медицинский колледж имени Героя "
+            "Советского Союза Ф.А. Пушиной",
+        ),
+    ),
+    (
+        "Сарапул", "Сарапульский техникум машиностроения и информационных технологий", "СПО",
+        ("Сарапульский техникум машиностроения и информационных технологий",),
+    ),
+    (
+        "Сарапул", "БПОУ УР «Сарапульский политехнический техникум»", "СПО",
+        ("БПОУ УР «Сарапульский политехнический техникум»",),
+    ),
+    (
+        "Сарапул", "БПОУ УР «Сарапульский многопрофильный колледж»", "СПО",
+        ("БПОУ УР «Сарапульский многопрофильный колледж»",),
+    ),
+    (
+        "Сарапул",
+        "БПОУ УР «Сарапульский колледж социально-педагогических технологий сервис»",
+        "СПО",
+        (
+            "БПОУ УР «Сарапульский колледж социально-педагогических технологий и сервиса»",
+        ),
+    ),
+    (
+        "Сарапул", "Медицинский колледж филиал в г.Сарапуле", "СПО",
+        (
+            "Сарапульский филиал АПОУ УР Республиканский медицинский колледж имени Героя "
+            "Советского Союза Ф.А. Пушиной",
+        ),
+    ),
+    (
+        "Сюмси", "БПОУ УР «Сюмсинский техникум лесного и сельского хозяйства»", "СПО",
+        ("БПОУ УР «Сюмсинский техникум лесного и сельского хозяйства»",),
+    ),
+    (
+        "Ува", "БПОУ УР «Увинский профессиональный колледж»", "СПО",
+        ("БПОУ УР «Увинский профессиональный колледж»",),
+    ),
+    (
+        "Яр", "БПОУ УР «Ярский политехникум»", "СПО",
+        ("БПОУ УР «Ярский политехникум»",),
+    ),
+)
+
+REPORT_INSTITUTION_TO_FORM = {}
+
+for _form_index, (_form_district, _form_name, _form_level, _form_sources) in enumerate(REPORT_FORM_ROWS):
+    for _form_source in _form_sources:
+        REPORT_INSTITUTION_TO_FORM[_normalize_institution_name(_form_source)] = _form_index
+
+def _resolve_form_index(institution):
+    """Номер строки формы для заведения из анкеты; терпимо к написанию названия."""
+    key = _normalize_institution_name(institution)
+    if not key:
+        return None
+    form_index = REPORT_INSTITUTION_TO_FORM.get(key)
+    if form_index is not None:
+        return form_index
+    alias_target = INSTITUTION_ALIASES_NORMALIZED.get(key)
+    if alias_target:
+        return REPORT_INSTITUTION_TO_FORM.get(_normalize_institution_name(alias_target))
+    close = difflib.get_close_matches(key, REPORT_INSTITUTION_TO_FORM, n=1, cutoff=0.9)
+    if close:
+        form_index = REPORT_INSTITUTION_TO_FORM[close[0]]
+        log.warning(
+            "Заведение %r отнесено к строке формы %r", institution, REPORT_FORM_ROWS[form_index][1]
+        )
+        return form_index
+    return None
+
+def _form_level_metrics(level_rows):
+    """Показатели графы формы для одной группы студентов (ПОО или ВО)."""
+    risk_rows = [r for r in level_rows if calculate_scores(dict(r))[1] >= REPORT_RISK_THRESHOLD]
+    graduate_rows = [r for r in level_rows if _is_yes(r.get("graduate"))]
+    risk_graduate_rows = [r for r in risk_rows if _is_yes(r.get("graduate"))]
+    return {
+        "assessed": len(level_rows),
+        "graduates": len(graduate_rows),
+        "risk": len(risk_rows),
+        "risk_special": sum(1 for r in risk_rows if _has_special_circumstances(r)),
+        "risk_graduates": len(risk_graduate_rows),
+        "risk_graduates_special": sum(
+            1 for r in risk_graduate_rows if _has_special_circumstances(r)
+        ),
+    }
+
+def _form_metrics_values(metrics):
+    """Шесть чисел графы: всего, из них выпускники, под риском и далее по форме."""
+    return [
+        metrics["assessed"], metrics["graduates"], metrics["risk"],
+        metrics["risk_special"], metrics["risk_graduates"],
+        metrics["risk_graduates_special"],
+    ]
+
+def _collect_form_stats(rows):
+    """Разложить анкеты по строкам формы; анкеты вне формы не учитываются.
+
+    Уровень берём из самой формы (графы ПОО или ОО ВО), а не из названия
+    заведения: так цифры всегда попадают в те графы, что размечены в шаблоне.
+    """
+    stats = [{"СПО": [], "ВО": [], "Не указано": []} for _ in REPORT_FORM_ROWS]
+    for row in rows:
+        form_index = _resolve_form_index(row.get("institution"))
+        if form_index is None:
+            continue
+        stats[form_index][REPORT_FORM_ROWS[form_index][2]].append(row)
+    return stats
+
+def _count_rows_outside_form(rows):
+    """Сколько анкет не нашло себе строку в форме (такого заведения в перечне нет)."""
+    return sum(
+        1 for row in rows
+        if _resolve_form_index(row.get("institution")) is None
+    )
+
+def _count_unfinished_surveys(today_only=False):
+    """Сколько человек начали анкету, но так и не дошли до конца.
+
+    Учтены только те, кто ни разу не завершил анкету: если человек уже
+    заполнил её когда-то (есть created_at), он в форму попадает.
+    """
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        sql = (
+            "SELECT COUNT(*) FROM progress p "
+            "LEFT JOIN answers a ON a.user_id = p.user_id "
+            "WHERE p.started <> 2 AND p.step_index < %s AND a.created_at IS NULL"
+        )
+        params = [len(STEPS)]
+        if today_only:
+            sql += " AND p.started_at::date = %s"
+            params.append(date.today())
+        c.execute(sql, tuple(params))
+        row = c.fetchone()
+        return int(row[0]) if row else 0
+    finally:
+        conn.close()
+
+def _write_report_form_sheet(ws, stats):
+    """Лист с заполненной формой: шапка шаблона, номера граф и строки заведений."""
+    thin = Side(style="thin", color="000000")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    header_font = Font(bold=True, size=10)
+    center = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+    for coordinate, text in REPORT_FORM_HEADERS.items():
+        cell = ws[coordinate]
+        cell.value = text
+    for merged_range in REPORT_FORM_MERGES:
+        ws.merge_cells(merged_range)
+
+    for col_idx, label in enumerate(REPORT_COLUMN_LABELS, start=3):
+        ws.cell(row=REPORT_HEADER_ROWS, column=col_idx, value=label)
+
+    first_data_row = REPORT_HEADER_ROWS + 1
+    for offset, (district, name, form_level, _sources) in enumerate(REPORT_FORM_ROWS):
+        excel_row = first_data_row + offset
+        ws.cell(row=excel_row, column=1, value=district)
+        ws.cell(row=excel_row, column=2, value=name)
+        spo_values = _form_metrics_values(_form_level_metrics(stats[offset]["СПО"]))
+        vo_values = _form_metrics_values(_form_level_metrics(stats[offset]["ВО"]))
+        empty_marker = [REPORT_EMPTY_MARKER] * 6
+        if form_level == "ВО":
+            # ВУЗу нечего показывать в графах ПОО, если среди его анкет нет студентов ПОО.
+            spo_cells = spo_values if stats[offset]["СПО"] else empty_marker
+            vo_cells = vo_values
+        else:
+            spo_cells = spo_values
+            vo_cells = vo_values if stats[offset]["ВО"] else empty_marker
+        for col_idx, value in enumerate(list(spo_cells) + list(vo_cells), start=3):
+            ws.cell(row=excel_row, column=col_idx, value=value)
+        name_lines = max(1, -(-len(name) // 38))
+        ws.row_dimensions[excel_row].height = max(31.5, 15.0 * name_lines + 3)
+
+    last_data_row = first_data_row + len(REPORT_FORM_ROWS) - 1
+
+    # «Место на-хождение» объединяем по группам одного района, как в шаблоне.
+    group_start = 0
+    districts = [form_row[0] for form_row in REPORT_FORM_ROWS]
+    for index in range(1, len(districts) + 1):
+        if index == len(districts) or districts[index] != districts[group_start]:
+            if index - group_start > 1:
+                ws.merge_cells(
+                    start_row=first_data_row + group_start, start_column=1,
+                    end_row=first_data_row + index - 1, end_column=1
+                )
+            group_start = index
+
+    empty_fill = PatternFill(
+        start_color=REPORT_EMPTY_FILL_COLOR,
+        end_color=REPORT_EMPTY_FILL_COLOR,
+        fill_type="solid"
+    )
+    for cells_row in ws.iter_rows(
+        min_row=1, max_row=last_data_row, min_col=1, max_col=14
+    ):
+        for cell in cells_row:
+            cell.border = border
+            if cell.row <= REPORT_HEADER_ROWS:
+                cell.font = header_font
+                cell.alignment = center
+            elif cell.column == 2:
+                cell.alignment = Alignment(
+                    horizontal="justify", vertical="center", wrap_text=True
+                )
+            else:
+                cell.alignment = center
+            # Графы с пометкой «х» (информации нет) заливаем серым.
+            if cell.row > REPORT_HEADER_ROWS and cell.value == REPORT_EMPTY_MARKER:
+                cell.fill = empty_fill
+
+    ws.row_dimensions[1].height = 56.25
+    ws.row_dimensions[4].height = 77.25
+    for column, width in REPORT_FORM_WIDTHS.items():
+        ws.column_dimensions[column].width = width
+
+    ws.print_title_rows = f"1:{REPORT_HEADER_ROWS}"
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
+
+def _write_report_summary_row(
+    ws, row, label, rows, border, center, bold=False, fill=None, indent=0
+):
+    """Записать строку сводки: уровень/курс и те же шесть показателей."""
+    values = [label] + _form_metrics_values(_form_level_metrics(rows))
+    for col_idx, value in enumerate(values, start=1):
+        cell = ws.cell(row=row, column=col_idx, value=value)
+        cell.alignment = center
+        cell.border = border
+        if bold:
+            cell.font = Font(bold=True)
+        if fill is not None:
+            cell.fill = fill
+    if indent:
+        ws.cell(row=row, column=1).alignment = Alignment(
+            horizontal="left", vertical="center", indent=indent
+        )
+
+def _write_report_summary_sheet(ws, stats, skipped, today_only):
+    """Сводка по уровням обучения и сколько человек не попало в форму."""
+    thin = Side(style="thin", color="000000")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    center = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    header_fill = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
+
+    ws["A1"] = f"Сводка к отчёту «{REPORT_TITLE}»"
+    ws["A1"].font = Font(bold=True, size=12)
+    ws["A2"] = f"Дата формирования: {datetime.now().strftime('%d.%m.%Y %H:%M')}"
+    ws["A3"] = (
+        f"Учтены анкеты за {date.today().strftime('%d.%m.%Y')}"
+        if today_only else "Учтены все анкеты из базы"
+    )
+
+    headers = (
+        "Уровень обучения",
+        "Анкет, чел.",
+        "Из них выпускных курсов",
+        "Под риском нетрудоустройства (5 и более баллов)",
+        "из них призывающихся на военную службу или собирающихся осуществлять "
+        "уход за ребенком",
+        "из них студентов выпускных курсов",
+        "из них призывающихся на военную службу или собирающихся осуществлять "
+        "уход за ребенком",
+    )
+    header_row = 5
+    for col_idx, header in enumerate(headers, start=1):
+        cell = ws.cell(row=header_row, column=col_idx, value=header)
+        cell.font = Font(bold=True, size=10)
+        cell.alignment = center
+        cell.border = border
+        cell.fill = header_fill
+
+    grouped = _grouped_report_rows(stats)
+    totals = grouped["СПО"] + grouped["ВО"] + grouped["Не указано"]
+    levels = [
+        level for level in ("СПО", "ВО", "Не указано") if grouped[level]
+    ]
+
+    level_fill = PatternFill(start_color="EDEDED", end_color="EDEDED", fill_type="solid")
+    total_fill = PatternFill(start_color="DDEBF7", end_color="DDEBF7", fill_type="solid")
+    excel_row = header_row
+    for level in levels:
+        level_rows = grouped[level]
+        excel_row += 1
+        _write_report_summary_row(
+            ws, excel_row, level, level_rows, border, center,
+            bold=True, fill=level_fill
+        )
+        # Под уровнем — только те курсы, по которым есть анкеты.
+        for course_label in COURSE_LABELS:
+            course_rows = [
+                r for r in level_rows if _course_label(r) == course_label
+            ]
+            if not course_rows:
+                continue
+            excel_row += 1
+            _write_report_summary_row(
+                ws, excel_row, f"{level} {course_label}", course_rows,
+                border, center, indent=1
+            )
+
+    excel_row += 1
+    _write_report_summary_row(
+        ws, excel_row, "ИТОГО", totals, border, center,
+        bold=True, fill=total_fill
+    )
+
+    # Сколько человек осталось за рамками формы: не завершили анкету или их
+    # заведения нет в перечне.
+    excel_row += 2
+    ws.cell(row=excel_row, column=1, value="Не попали в форму отчёта").font = Font(
+        bold=True, size=11
+    )
+    for label, value in (
+        ("Начали, но не завершили анкету, чел.", skipped["unfinished"]),
+        ("Анкет с заведением, которого нет в форме, чел.", skipped["outside_form"]),
+    ):
+        excel_row += 1
+        label_cell = ws.cell(row=excel_row, column=1, value=label)
+        label_cell.alignment = Alignment(
+            horizontal="left", vertical="center", wrap_text=True
+        )
+        label_cell.border = border
+        value_cell = ws.cell(row=excel_row, column=2, value=value)
+        value_cell.alignment = center
+        value_cell.border = border
+
+    for column, width in {
+        "A": 46, "B": 12, "C": 14, "D": 20, "E": 26, "F": 16, "G": 26
+    }.items():
+        ws.column_dimensions[column].width = width
+
+def _grouped_report_rows(stats):
+    """Собрать строки отчёта по уровням обучения (СПО, ВО, Не указано)."""
+    grouped = {"СПО": [], "ВО": [], "Не указано": []}
+    for row_stats in stats:
+        for level, level_rows in row_stats.items():
+            grouped[level].extend(level_rows)
+    return grouped
+
+def _build_report_workbook(rows, today_only=False, unfinished_count=0):
+    """Собрать книгу отчёта (форма и сводка с разбивкой по курсам)."""
+    stats = _collect_form_stats(rows)
+    skipped = {
+        "unfinished": unfinished_count,
+        "outside_form": _count_rows_outside_form(rows),
+    }
+    wb = Workbook()
+    form_ws = wb.active
+    form_ws.title = REPORT_FORM_SHEET
+    _write_report_form_sheet(form_ws, stats)
+    _write_report_summary_sheet(
+        wb.create_sheet(title=REPORT_SUMMARY_SHEET), stats, skipped, today_only
+    )
+
+    fd, path = tempfile.mkstemp(suffix=".xlsx")
+    os.close(fd)
+    wb.save(path)
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        raise RuntimeError("Не удалось создать файл отчёта.")
+    return path
+
+def _report_message_text(stats, today_only):
+    spo_rows = [row for row_stats in stats for row in row_stats["СПО"]]
+    vo_rows = [row for row_stats in stats for row in row_stats["ВО"]]
+    form_rows = spo_rows + vo_rows
+    risk_count = sum(
+        1 for r in form_rows if calculate_scores(dict(r))[1] >= REPORT_RISK_THRESHOLD
+    )
+    filled_count = sum(1 for level_rows in stats if level_rows["СПО"] or level_rows["ВО"])
+    present_labels = _present_course_labels(form_rows)
+    course_totals = _course_counts(form_rows, present_labels)
+    courses_text = ", ".join(
+        f"{label} — {count}"
+        for label, count in zip(present_labels, course_totals)
+        if count
+    )
+    period = "за сегодня" if today_only else "за весь период"
+    lines = [
+        f"📋 Отчёт по форме «{REPORT_TITLE}» {period} готов.",
+        "",
+        f"• Всего анкет: {len(form_rows)} (ПОО — {len(spo_rows)}, ВО — {len(vo_rows)})",
+        f"• Под риском нетрудоустройства (5 и более баллов): {risk_count}",
+        f"• Заведений в форме: {len(REPORT_FORM_ROWS)}, из них с анкетами: {filled_count}",
+    ]
+    if courses_text:
+        lines.append(f"• По курсам: {courses_text}")
+    lines += [
+        "",
+        f"Лист «{REPORT_FORM_SHEET}» — форма с заполненными графами, "
+        f"лист «{REPORT_SUMMARY_SHEET}» — сводка по уровням обучения "
+        f"с разбивкой по курсам СПО/ВО."
+    ]
+    return "\n".join(lines)
+
+
+async def report_to_max(session, chat_id, today_only=False, user_id=None):
+    """Сформировать и отправить админу заполненную форму отчёта (MAX)."""
+    rows = _fetch_answers(today_only)
+
+    if not rows:
+        await send_message(
+            session, chat_id,
+            MESSAGES["no_data_report_today"] if today_only else MESSAGES["no_data_report"],
+            user_id=user_id,
+        )
+        return True
+
+    stats = _collect_form_stats(rows)
+    unfinished_count = _count_unfinished_surveys(today_only)
+    path = None
+    try:
+        path = _build_report_workbook(rows, today_only, unfinished_count)
+        size = os.path.getsize(path)
+        log.info("Отчёт: файл готов chat_id=%s rows=%s size=%s байт", chat_id, len(rows), size)
+        title = (
+            f"Отчёт за {date.today().strftime('%d.%m.%Y')}"
+            if today_only else "Отчёт о риске нетрудоустройства"
+        )
+        result = await api_upload_file(session, path, title + ".xlsx")
+        token = result.get("token")
+        if not token:
+            raise RuntimeError(f"Нет token в ответе upload: {result}")
+        attachments = [{"type": "file", "payload": {"token": token}}]
+        await api_send_message(
+            session, chat_id,
+            _report_message_text(stats, today_only),
+            attachments, user_id,
+        )
+        log.info("Отчёт: отправлен chat_id=%s", chat_id)
+        return True
+    except Exception as exc:
+        log.exception("Не удалось сформировать/отправить отчёт для chat_id=%s", chat_id)
+        try:
+            await send_message(
+                session, chat_id,
+                "❌ Не удалось сформировать или отправить отчёт. Подробности в журнале.",
+                user_id=user_id,
+            )
+        except Exception:
+            log.exception("Не удалось отправить сообщение об ошибке отчёта")
+    finally:
+        if path:
+            try:
+                os.remove(path)
+            except OSError:
+                log.warning("Не удалось удалить временный файл отчёта: %s", path)
+
 # ----------------- ОСНОВНАЯ ЛОГИКА -----------------
 async def handle_message(session, chat_id, db_id, text, user_id=None, attachments=None):
     log.info("handle_message: chat_id=%s, db_id=%s, text=%r", chat_id, db_id, text[:50])
@@ -1579,14 +2441,16 @@ async def handle_message(session, chat_id, db_id, text, user_id=None, attachment
                                          _normalized, attachments, user_id=user_id):
         return
 
-    # --- /отчет: заглушка (нет справочника формы) ---
-    if text_lower.startswith("/отчет") or text_lower.startswith("/отчёт"):
+    # --- /отчет: форма «Оценка риска нетрудоустройства» ---
+    if text_lower.startswith("/отчет") or text_lower.startswith("/отчёт") or text_lower.startswith("/report"):
         if abs(db_id) in ADMIN_IDS:
+            today_only = "сегодня" in text_lower or "today" in text_lower
             await send_message(
                 session, chat_id,
-                "⚠️ Отчёт по форме пока недоступен: не задан справочник REPORT_FORM_ROWS.",
+                "📋 Запрос на отчёт по форме принят. Подготавливаю файл…",
                 user_id=user_id,
             )
+            asyncio.create_task(report_to_max(session, chat_id, today_only=today_only, user_id=user_id))
         else:
             await send_message(session, chat_id, MESSAGES["admin_only"], user_id=user_id)
         return
