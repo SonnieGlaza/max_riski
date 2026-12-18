@@ -2347,34 +2347,11 @@ def _report_message_text(stats, today_only):
     spo_rows = [row for row_stats in stats for row in row_stats["СПО"]]
     vo_rows = [row for row_stats in stats for row in row_stats["ВО"]]
     form_rows = spo_rows + vo_rows
-    risk_count = sum(
-        1 for r in form_rows if calculate_scores(dict(r))[1] >= REPORT_RISK_THRESHOLD
-    )
-    filled_count = sum(1 for level_rows in stats if level_rows["СПО"] or level_rows["ВО"])
-    present_labels = _present_course_labels(form_rows)
-    course_totals = _course_counts(form_rows, present_labels)
-    courses_text = ", ".join(
-        f"{label} — {count}"
-        for label, count in zip(present_labels, course_totals)
-        if count
-    )
     period = "за сегодня" if today_only else "за весь период"
-    lines = [
-        f"📋 Отчёт по форме «{REPORT_TITLE}» {period} готов.",
-        "",
-        f"• Всего анкет: {len(form_rows)} (ПОО — {len(spo_rows)}, ВО — {len(vo_rows)})",
-        f"• Под риском нетрудоустройства (5 и более баллов): {risk_count}",
-        f"• Заведений в форме: {len(REPORT_FORM_ROWS)}, из них с анкетами: {filled_count}",
-    ]
-    if courses_text:
-        lines.append(f"• По курсам: {courses_text}")
-    lines += [
-        "",
-        f"Лист «{REPORT_FORM_SHEET}» — форма с заполненными графами, "
-        f"лист «{REPORT_SUMMARY_SHEET}» — сводка по уровням обучения "
-        f"с разбивкой по курсам СПО/ВО."
-    ]
-    return "\n".join(lines)
+    return (
+        "📋 Отчёт по форме " + period + ":\n"
+        + f"Всего анкет: {len(form_rows)} (ПОО — {len(spo_rows)}, ВО — {len(vo_rows)})"
+    )
 
 
 async def report_to_max(session, chat_id, today_only=False, user_id=None):
@@ -2445,11 +2422,6 @@ async def handle_message(session, chat_id, db_id, text, user_id=None, attachment
     if text_lower.startswith("/отчет") or text_lower.startswith("/отчёт") or text_lower.startswith("/report"):
         if abs(db_id) in ADMIN_IDS:
             today_only = "сегодня" in text_lower or "today" in text_lower
-            await send_message(
-                session, chat_id,
-                "📋 Запрос на отчёт по форме принят. Подготавливаю файл…",
-                user_id=user_id,
-            )
             asyncio.create_task(report_to_max(session, chat_id, today_only=today_only, user_id=user_id))
         else:
             await send_message(session, chat_id, MESSAGES["admin_only"], user_id=user_id)
