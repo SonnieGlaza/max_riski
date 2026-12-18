@@ -29,6 +29,7 @@ PHONE_PATTERN = re.compile(r'^(\+7|7|8)?[\s\-]?\(?\d{3}\)?[\s\-]?\d{3}[\s\-]?\d{
 EMAIL_PATTERN = re.compile(r'^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$')
 NAME_PATTERN = re.compile(r"^[а-яёА-ЯЁa-zA-Z]+(?:['\-][а-яёА-ЯЁa-zA-Z]+)*$")
 
+
 def format_numbered_list(items, start_from=1, truncate=True):
     lines = []
     for i, item in enumerate(items, start=start_from):
@@ -37,12 +38,15 @@ def format_numbered_list(items, start_from=1, truncate=True):
         lines.append(f"{i} — {item}")
     return "\n".join(lines)
 
+
 def to_db_id(chat_id):
     return -abs(int(chat_id))
+
 
 # ----------------- БАЗА ДАННЫХ -----------------
 def get_db():
     return psycopg2.connect(DATABASE_URL)
+
 
 def init_db():
     conn = get_db()
@@ -180,6 +184,7 @@ def unregister_opt_out(db_id):
     finally:
         conn.close()
 
+
 def get_progress(db_id):
     conn = get_db()
     c = conn.cursor()
@@ -187,6 +192,7 @@ def get_progress(db_id):
     row = c.fetchone()
     conn.close()
     return (row[0], row[1], row[2]) if row else (0, 0, 0)
+
 
 def set_progress(db_id, step_index, uni_page=0, started=1):
     conn = get_db()
@@ -210,11 +216,12 @@ def set_progress(db_id, step_index, uni_page=0, started=1):
     conn.commit()
     conn.close()
 
+
 def save_answer(db_id, field, value):
-    cols = ["fio","institution","specialty","study_group","course","form_of_study",
-            "contacts","employment_status","target_contract","experience",
-            "practice_eval","events","resume_status","interview_training",
-            "special_status","military","maternity","graduate","post_plans","help_needed"]
+    cols = ["fio", "institution", "specialty", "study_group", "course", "form_of_study",
+            "contacts", "employment_status", "target_contract", "experience",
+            "practice_eval", "events", "resume_status", "interview_training",
+            "special_status", "military", "maternity", "graduate", "post_plans", "help_needed"]
     if field not in cols:
         return
     conn = get_db()
@@ -223,6 +230,7 @@ def save_answer(db_id, field, value):
     c.execute(f"UPDATE answers SET {field}=%s WHERE user_id=%s", (value, db_id))
     conn.commit()
     conn.close()
+
 
 def check_answered(db_id, step_key):
     conn = get_db()
@@ -243,6 +251,7 @@ def check_answered(db_id, step_key):
         row = c.fetchone()
         conn.close()
         return row is not None and row[0]
+
 
 # ----------------- ВУЗы -----------------
 UNIVERSITIES = [
@@ -609,6 +618,7 @@ def make_keyboard(kb_type):
         ]}}]
     return None
 
+
 # ----------------- HTTP КЛИЕНТ MAX API -----------------
 async def api_send_message(session, chat_id, text, attachments=None, user_id=None):
     url = f"{BASE_URL}/messages"
@@ -634,42 +644,38 @@ async def api_send_message(session, chat_id, text, attachments=None, user_id=Non
             chunks.append(remaining[:split_pos])
             remaining = remaining[split_pos:].lstrip("\n")
 
+    last_status, last_body = 0, ""
     for i, chunk in enumerate(chunks):
         body = {"text": chunk}
         if attachments and i == len(chunks) - 1:
             body["attachments"] = attachments
         try:
             async with session.post(url, params=params, headers=headers, json=body) as resp:
-                resp_text = await resp.text()
+                last_status, last_body = resp.status, await resp.text()
                 if resp.status != 200:
-                    log.error("POST /messages -> %s: %s", resp.status, resp_text)
-                    if not user_id and "chat_id" in params:
-                        log.info("Пробую отправить через user_id=%s", chat_id)
-                        params2 = {"user_id": chat_id}
-                        async with session.post(url, params=params2, headers=headers, json=body) as resp2:
-                            resp2_text = await resp2.text()
-                            if resp2.status != 200:
-                                log.error("POST /messages (user_id) -> %s: %s", resp2.status, resp2_text)
-                            else:
-                                log.debug("Отправлено через user_id")
+                    log.error("POST /messages -> %s: %s", resp.status, last_body)
                 else:
                     log.debug("Сообщение отправлено, status=%s", resp.status)
         except Exception as e:
             log.error("Ошибка отправки: %s", e)
         if len(chunks) > 1:
             await asyncio.sleep(0.5)
+    return last_status, last_body
+
 
 async def api_get_updates(session, marker=None):
     params = {"limit": 100, "timeout": 30}
     if marker is not None:
         params["marker"] = marker
     headers = {"Authorization": MAX_TOKEN}
-    async with session.get(f"{BASE_URL}/updates", params=params, headers=headers, timeout=aiohttp.ClientTimeout(total=95)) as resp:
+    async with session.get(f"{BASE_URL}/updates", params=params, headers=headers,
+                           timeout=aiohttp.ClientTimeout(total=95)) as resp:
         resp_text = await resp.text()
         if resp.status != 200:
             log.error("GET /updates -> %s: %s", resp.status, resp_text)
             return {"updates": [], "marker": marker}
         return json.loads(resp_text)
+
 
 async def api_get_bot_info(session):
     """Получает информацию о боте — нужен user_id чтобы отличать свои сообщения от пользовательских."""
@@ -687,6 +693,7 @@ async def api_get_bot_info(session):
         log.error("Ошибка GET /me: %s", e)
     return None
 
+
 async def api_get_chat_messages(session, chat_id, count=5):
     """Получает последние сообщения из чата. Возвращает массив (новые первыми)."""
     headers = {"Authorization": MAX_TOKEN}
@@ -703,6 +710,7 @@ async def api_get_chat_messages(session, chat_id, count=5):
         log.debug("Ошибка GET /messages: %s", e)
         return []
 
+
 async def api_delete_webhook(session):
     headers = {"Authorization": MAX_TOKEN}
     try:
@@ -711,20 +719,64 @@ async def api_delete_webhook(session):
     except Exception as e:
         log.warning("delete_webhook: %s", e)
 
-async def api_upload_file(session, file_path, filename):
+
+async def api_get_upload_url(session, upload_type="file"):
+    """Шаг 1: просим у MAX URL для загрузки файла."""
     headers = {"Authorization": MAX_TOKEN}
+    async with session.post(f"{BASE_URL}/uploads", params={"type": upload_type},
+                            headers=headers) as resp:
+        resp_text = await resp.text()
+        if resp.status != 200:
+            raise Exception(f"POST /uploads -> {resp.status}: {resp_text}")
+        return json.loads(resp_text)  # ожидаем {"url": "...", "token": "..."}
+
+
+async def api_upload_file(session, file_path, filename):
+    """Шаг 2: заливаем файл на полученный URL и забираем токен."""
+    info = await api_get_upload_url(session, "file")
+    upload_url = info.get("url")
+    if not upload_url:
+        raise Exception(f"В ответе /uploads нет url: {info}")
+
     with open(file_path, "rb") as f:
         data = aiohttp.FormData()
-        data.add_field("file", f, filename=filename)
-        async with session.post(f"{BASE_URL}/uploads?type=file", headers=headers, data=data) as resp:
-            result = await resp.json()
-            log.info("Upload result: %s", result)
-            return result
+        data.add_field("data", f, filename=filename,
+                       content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        async with session.post(upload_url, data=data) as resp:
+            body = await resp.text()
+            if resp.status not in (200, 201):
+                raise Exception(f"Загрузка файла -> {resp.status}: {body}")
+            try:
+                result = json.loads(body)
+            except Exception:
+                result = {}
+
+    token = result.get("token") or info.get("token")
+    if not token:
+        raise Exception(f"Токен не получен. /uploads: {info}, загрузка: {body[:200]}")
+    log.info("Файл загружен, token получен")
+    return token
+
 
 # ----------------- ОТПРАВКА СООБЩЕНИЙ -----------------
 async def send_message(session, chat_id, message, keyboard_type=None, user_id=None):
     attachments = make_keyboard(keyboard_type)
     await api_send_message(session, chat_id, message, attachments, user_id)
+
+
+async def send_with_file_retry(session, chat_id, msg, attachments, user_id=None):
+    """Отправка сообщения с вложением: MAX иногда отвечает 400 attachment.not.ready,
+    если файл загружен только что. Повторяем с нарастающей паузой."""
+    for attempt in range(5):
+        status, body = await api_send_message(session, chat_id, msg, attachments, user_id=user_id)
+        if status == 200:
+            return True
+        if status == 400 and "attachment.not.ready" in body:
+            await asyncio.sleep(min(0.5 * (2 ** attempt), 5))
+            continue
+        return False
+    return False
+
 
 # ----------------- ВОПРОСЫ -----------------
 async def ask_university_page(session, chat_id, db_id, page, user_id=None):
@@ -743,6 +795,7 @@ async def ask_university_page(session, chat_id, db_id, page, user_id=None):
         message += f"\n\n{nav_text}"
     message += "\n\nВведите номер вашего учебного заведения."
     await send_message(session, chat_id, message, user_id=user_id)
+
 
 async def ask_step(session, chat_id, db_id, step_key, uni_page=0, user_id=None):
     if step_key == "institution":
@@ -771,6 +824,7 @@ async def ask_step(session, chat_id, db_id, step_key, uni_page=0, user_id=None):
     else:
         await send_message(session, chat_id, QUESTIONS[step_key], user_id=user_id)
 
+
 async def advance_step(session, chat_id, db_id, step_index, user_id=None):
     next_idx = step_index + 1
     if next_idx >= len(STEPS):
@@ -789,6 +843,7 @@ async def advance_step(session, chat_id, db_id, step_index, user_id=None):
         set_progress(db_id, next_idx, 0, 1)
         await ask_step(session, chat_id, db_id, STEPS[next_idx], user_id=user_id)
 
+
 # ----------------- ПАРСИНГ -----------------
 def validate_contact(text):
     text = text.strip()
@@ -804,6 +859,7 @@ def validate_contact(text):
         return True, text.lower()
     return False, None
 
+
 def parse_single_number(text, max_val):
     text = text.strip()
     if text.isdigit():
@@ -811,6 +867,7 @@ def parse_single_number(text, max_val):
         if 1 <= n <= max_val:
             return n
     return None
+
 
 def parse_multi_numbers(text, max_val):
     try:
@@ -821,6 +878,7 @@ def parse_multi_numbers(text, max_val):
         return nums
     except ValueError:
         return None
+
 
 # ----------------- ПОДСЧЁТ БАЛЛОВ -----------------
 def calculate_scores(row):
@@ -833,9 +891,9 @@ def calculate_scores(row):
         scores["employment"] = 0
     elif "ничего из вышеперечисленного" in emp:
         scores["employment"] = 1
-    elif "Работаю временно (разовые подработки), не по специальности обучения" in emp:
-        scores ["employment"] = 1
-        
+    elif "работаю временно (разовые подработки), не по специальности обучения" in emp:
+        scores["employment"] = 1
+
     tc = (row.get("target_contract") or "").lower()
     if "да" in tc and "нет" not in tc:
         scores["target_contract"] = 0
@@ -888,6 +946,7 @@ def calculate_scores(row):
 
     total = sum(v for v in scores.values())
     return scores, total
+
 
 # ----------------- ВЫГРУЗКА -----------------
 def generate_xlsx(today_only=False):
@@ -1013,6 +1072,7 @@ def generate_xlsx(today_only=False):
     wb.save(fname)
     return fname, rows
 
+
 async def export_to_max(session, chat_id, today_only=False, user_id=None):
     fname, rows = generate_xlsx(today_only=today_only)
 
@@ -1029,10 +1089,8 @@ async def export_to_max(session, chat_id, today_only=False, user_id=None):
         else:
             file_title = "Выгрузка анкет.xlsx"
 
-        result = await api_upload_file(session, fname, file_title)
-        if "token" not in result:
-            raise Exception(f"Нет token в ответе: {result}")
-        file_token = result["token"]
+        result_token = await api_upload_file(session, fname, file_title)
+        file_token = result_token
         attachments = [{"type": "file", "payload": {"token": file_token}}]
 
         sheet_list = []
@@ -1058,7 +1116,9 @@ async def export_to_max(session, chat_id, today_only=False, user_id=None):
             f"Всего анкет: {len(rows)}"
         )
 
-        await api_send_message(session, chat_id, msg, attachments, user_id)
+        sent = await send_with_file_retry(session, chat_id, msg, attachments, user_id=user_id)
+        if not sent:
+            raise Exception("MAX не принял сообщение с вложением (см. лог выше)")
 
     except Exception as e:
         log.error("Ошибка загрузки .xlsx: %s", e)
@@ -1092,6 +1152,7 @@ async def export_to_max(session, chat_id, today_only=False, user_id=None):
     finally:
         if os.path.exists(fname):
             os.remove(fname)
+
 
 # ----------------- ОСНОВНАЯ ЛОГИКА -----------------
 async def handle_message(session, chat_id, db_id, text, user_id=None):
@@ -1137,6 +1198,8 @@ async def handle_message(session, chat_id, db_id, text, user_id=None):
         return
 
     if text_lower in ["/export", "/выгрузить"]:
+        log.info("Проверка админки: abs(db_id)=%s, ADMIN_IDS=%s, вход=%s",
+                 abs(db_id), ADMIN_IDS, abs(db_id) in ADMIN_IDS)
         if abs(db_id) in ADMIN_IDS:
             await export_to_max(session, chat_id, today_only=False, user_id=user_id)
         else:
@@ -1144,6 +1207,8 @@ async def handle_message(session, chat_id, db_id, text, user_id=None):
         return
 
     if text_lower in ["/export today", "/выгрузить сегодня", "/выгрузить_сегодня"]:
+        log.info("Проверка админки: abs(db_id)=%s, ADMIN_IDS=%s, вход=%s",
+                 abs(db_id), ADMIN_IDS, abs(db_id) in ADMIN_IDS)
         if abs(db_id) in ADMIN_IDS:
             await export_to_max(session, chat_id, today_only=True, user_id=user_id)
         else:
@@ -1262,6 +1327,7 @@ async def handle_message(session, chat_id, db_id, text, user_id=None):
     save_answer(db_id, STEP_TO_DB[step_key], text)
     await advance_step(session, chat_id, db_id, step_index, user_id)
 
+
 # ----------------- ОБРАБОТКА СОБЫТИЙ -----------------
 async def handle_update(session, update):
     update_type = update.get("update_type", "")
@@ -1280,7 +1346,7 @@ async def handle_update(session, update):
             return
 
         await send_message(session, target, MESSAGES["welcome"], keyboard_type="start",
-                            user_id=user_id if not chat_id else None)
+                           user_id=user_id if not chat_id else None)
         return
 
     if update_type == "message_created":
@@ -1314,6 +1380,7 @@ async def handle_update(session, update):
         return
 
     log.info("Неизвестный тип события: %s", update_type)
+
 
 # ----------------- ОБРАБОТКА НЕПРОЧИТАННЫХ ПРИ ЗАПУСКЕ -----------------
 async def process_unread_on_startup(session, old_updates, bot_user_id):
@@ -1386,8 +1453,6 @@ async def process_unread_on_startup(session, old_updates, bot_user_id):
             if messages:
                 # Сообщения идут от новых к старым — первое самое свежее
                 last_msg = messages[0]
-                # Проверяем, от кого последнее сообщение
-                # В GET /messages ответе поле может называться "from" или "sender"
                 from_obj = last_msg.get("from") or last_msg.get("sender") or {}
                 from_user_id = from_obj.get("user_id")
 
@@ -1410,12 +1475,14 @@ async def process_unread_on_startup(session, old_updates, bot_user_id):
 
     log.info("Обработано при запуске: %d, пропущено (бот уже ответил): %d", processed, skipped)
 
+
 # ----------------- ЗАПУСК -----------------
 async def main():
     init_db()
     log.info("=== MAX бот запускается ===")
     log.info("Токен: %s...%s", MAX_TOKEN[:8], MAX_TOKEN[-4:])
     log.info("Base URL: %s", BASE_URL)
+    log.info("ADMIN_IDS загружены: %s", ADMIN_IDS)
 
     bot_start_time = time.time()
     log.info("Время старта: %s", time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(bot_start_time)))
@@ -1457,7 +1524,6 @@ async def main():
         marker = None
         old_updates = []
 
-        # Делаем несколько запросов чтобы выкачать все накопленные апдейты
         for _ in range(10):
             data = await api_get_updates(session, marker)
             new_marker = data.get("marker")
@@ -1470,7 +1536,6 @@ async def main():
                 ts = update.get("timestamp")
                 if ts and ts < bot_start_time:
                     old_updates.append(update)
-                # Если есть свежие среди первой пачки — тоже сохраняем
             if len(updates) < 100:
                 break
             await asyncio.sleep(0.2)
@@ -1515,6 +1580,7 @@ async def main():
             except Exception as e:
                 log.error("Ошибка polling: %s", e)
                 await asyncio.sleep(5)
+
 
 if __name__ == "__main__":
     asyncio.run(main())
