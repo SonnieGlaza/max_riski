@@ -1,4 +1,5 @@
 import os
+
 import re
 import json
 import asyncio
@@ -11,7 +12,15 @@ import aiohttp
 import ssl
 import certifi
 import time
-from datetime import datetime, date
+import difflib
+import tempfile
+from datetime import datetime, date, timedelta
+
+try:
+    import work_import
+except ImportError:
+    work_import = None
+    log.warning("work_import.py не найден: /работа отключена")
 
 logging.basicConfig(level=logging.DEBUG, format="%(asctime)s [MAX] %(levelname)s %(message)s")
 log = logging.getLogger("max_bot")
@@ -29,7 +38,6 @@ PHONE_PATTERN = re.compile(r'^(\+7|7|8)?[\s\-]?\(?\d{3}\)?[\s\-]?\d{3}[\s\-]?\d{
 EMAIL_PATTERN = re.compile(r'^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$')
 NAME_PATTERN = re.compile(r"^[а-яёА-ЯЁa-zA-Z]+(?:['\-][а-яёА-ЯЁa-zA-Z]+)*$")
 
-
 def format_numbered_list(items, start_from=1, truncate=True):
     lines = []
     for i, item in enumerate(items, start=start_from):
@@ -38,15 +46,12 @@ def format_numbered_list(items, start_from=1, truncate=True):
         lines.append(f"{i} — {item}")
     return "\n".join(lines)
 
-
 def to_db_id(chat_id):
     return -abs(int(chat_id))
-
 
 # ----------------- БАЗА ДАННЫХ -----------------
 def get_db():
     return psycopg2.connect(DATABASE_URL)
-
 
 def init_db():
     conn = get_db()
@@ -73,117 +78,34 @@ def init_db():
             started INTEGER DEFAULT 0
         )
     """)
-    # Связь «анкета в VK ↔ чат в MAX»: MAX не отдаёт телефон, поэтому адрес для
-    # рассылки в MAX берём отсюда. Заполняется, когда человек пишет MAX-боту.
     c.execute("""
-        CREATE TABLE IF NOT EXISTS max_contacts (
-            user_id BIGINT PRIMARY KEY,
-            max_chat_id BIGINT,
-            max_user_id BIGINT,
-            fio TEXT,
-            phone TEXT,
-            email TEXT,
-            source TEXT,
-            linked_at TIMESTAMPTZ NOT NULL DEFAULT now()
-        )
-    """)
-    c.execute("CREATE INDEX IF NOT EXISTS idx_max_contacts_chat ON max_contacts(max_chat_id)")
-    # «Не беспокоить»: таблицу создаёт и VK-бот; здесь — на случай запуска MAX отдельно.
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS opt_out (
-            id BIGSERIAL PRIMARY KEY,
+        CREATE TABLE IF NOT EXISTS outreach_actions (
+            id SERIAL PRIMARY KEY,
             user_id BIGINT,
-            email TEXT,
-            phone TEXT,
-            channel TEXT NOT NULL DEFAULT 'all',
-            source TEXT,
-            reason TEXT,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            city TEXT,
+            channel TEXT,
+            action TEXT,
+            created_at TIMESTAMP DEFAULT now()
         )
     """)
-    c.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_opt_out_user "
-              "ON opt_out(user_id) WHERE user_id IS NOT NULL")
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS work_services (
+            user_id BIGINT PRIMARY KEY,
+            pkr_plan TEXT, pkr_any TEXT, pkr_full TEXT,
+            internship TEXT, practice TEXT, target_education TEXT,
+            updated_at TIMESTAMP DEFAULT now()
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS work_import_drafts (
+            admin_id BIGINT PRIMARY KEY,
+            source TEXT,
+            payload TEXT,
+            created_at TIMESTAMP DEFAULT now()
+        )
+    """)
     conn.commit()
     conn.close()
-
-
-# ----------------- СВЯЗЬ С АНКЕТОЙ И «НЕ БЕСПОКОИТЬ» -----------------
-def register_max_contact(db_id, chat_id=None, user_id=None, fio=None):
-    """Запомнить адрес в MAX для человека из анкеты.
-
-    db_id — тот же ключ, что и в answers/progress: -|chat_id| для чатов,
-    либо user_id для личных диалогов. Обновляем только непустые поля, чтобы
-    повторное сообщение не затирало уже найденное ФИО.
-    """
-    if db_id is None:
-        return
-    conn = get_db()
-    try:
-        c = conn.cursor()
-        c.execute(
-            "INSERT INTO max_contacts (user_id, max_chat_id, max_user_id, fio, source) "
-            "VALUES (%s,%s,%s,%s,'max_bot') "
-            "ON CONFLICT (user_id) DO UPDATE SET "
-            "max_chat_id=COALESCE(EXCLUDED.max_chat_id, max_contacts.max_chat_id), "
-            "max_user_id=COALESCE(EXCLUDED.max_user_id, max_contacts.max_user_id), "
-            "fio=COALESCE(EXCLUDED.fio, max_contacts.fio), "
-            "linked_at=now()",
-            (db_id, chat_id, user_id, fio)
-        )
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        log.error("Не удалось сохранить связь с MAX для %s", db_id, exc_info=True)
-    finally:
-        conn.close()
-
-
-def is_opted_out(db_id):
-    """Стоит ли человек в списке «не беспокоить» (кнопка есть и в MAX-боте)."""
-    conn = get_db()
-    try:
-        c = conn.cursor()
-        c.execute("SELECT 1 FROM opt_out WHERE user_id=%s LIMIT 1", (db_id,))
-        return c.fetchone() is not None
-    finally:
-        conn.close()
-
-
-def register_opt_out(db_id):
-    conn = get_db()
-    try:
-        c = conn.cursor()
-        c.execute("SELECT 1 FROM opt_out WHERE user_id=%s LIMIT 1", (db_id,))
-        existed = c.fetchone() is not None
-        c.execute(
-            "INSERT INTO opt_out (user_id, channel, source, reason) "
-            "VALUES (%s,'all','max_bot','кнопка «не беспокоить» в MAX') "
-            "ON CONFLICT DO NOTHING",
-            (db_id,)
-        )
-        conn.commit()
-        return not existed
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-
-
-def unregister_opt_out(db_id):
-    conn = get_db()
-    try:
-        c = conn.cursor()
-        c.execute("DELETE FROM opt_out WHERE user_id=%s", (db_id,))
-        removed = c.rowcount or 0
-        conn.commit()
-        return removed > 0
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-
 
 def get_progress(db_id):
     conn = get_db()
@@ -192,7 +114,6 @@ def get_progress(db_id):
     row = c.fetchone()
     conn.close()
     return (row[0], row[1], row[2]) if row else (0, 0, 0)
-
 
 def set_progress(db_id, step_index, uni_page=0, started=1):
     conn = get_db()
@@ -216,12 +137,11 @@ def set_progress(db_id, step_index, uni_page=0, started=1):
     conn.commit()
     conn.close()
 
-
 def save_answer(db_id, field, value):
-    cols = ["fio", "institution", "specialty", "study_group", "course", "form_of_study",
-            "contacts", "employment_status", "target_contract", "experience",
-            "practice_eval", "events", "resume_status", "interview_training",
-            "special_status", "military", "maternity", "graduate", "post_plans", "help_needed"]
+    cols = ["fio","institution","specialty","study_group","course","form_of_study",
+            "contacts","employment_status","target_contract","experience",
+            "practice_eval","events","resume_status","interview_training",
+            "special_status","military","maternity","graduate","post_plans","help_needed"]
     if field not in cols:
         return
     conn = get_db()
@@ -230,7 +150,6 @@ def save_answer(db_id, field, value):
     c.execute(f"UPDATE answers SET {field}=%s WHERE user_id=%s", (value, db_id))
     conn.commit()
     conn.close()
-
 
 def check_answered(db_id, step_key):
     conn = get_db()
@@ -251,7 +170,6 @@ def check_answered(db_id, step_key):
         row = c.fetchone()
         conn.close()
         return row is not None and row[0]
-
 
 # ----------------- ВУЗы -----------------
 UNIVERSITIES = [
@@ -280,10 +198,10 @@ UNIVERSITIES = [
     "КПОУ УР «Удмуртский республиканский колледж культуры»",
     "АНПОО «Международный Восточно-Европейский колледж»",
     "АПОУ УР «Техникум радиоэлектроники и информационных технологий им. А.В. Воскресенского»",
-    "Можгинский филиал АПОУ УР Республиканский медицинский колледж имени Героя Советского Союза Ф.А. Пушиной",
-    "Сарапульский филиал АПОУ УР Республиканский медицинский колледж имени Героя Советского Союза Ф.А. Пушиной",
     "АПОУ УР «Республиканский медицинский колледж имени Героя Советского Союза Ф.А. Пушиной Министерства здравоохранения Удмуртской Республики»",
     "Республиканский медицинский колледж имени Героя Советского Союза Ф.А. Пушиной, Глазовский филиал",
+    "Сарапульский филиал АПОУ УР Республиканский медицинский колледж имени Героя Советского Союза Ф.А. Пушиной",
+    "Можгинский филиал АПОУ УР Республиканский медицинский колледж имени Героя Советского Союза Ф.А. Пушиной",
     "Воткинский филиал АПОУ УР «Республиканский медицинский колледж имени Героя Советского Союза Ф.А. Пушиной Министерства здравоохранения Удмуртской Республики»",
     "ПОЧУ «Ижевский техникум экономики, управления и права Удмуртпотребсоюза»",
     "АНПОО СПО «Ижевский финансово-юридический колледж»",
@@ -311,8 +229,8 @@ UNIVERSITIES = [
     "Камбарский филиал ФГБОУ ВО «Ижевский государственный технический университет имени М.Т. Калашникова»",
     "Глазовский инженерно-экономический институт(филиал) ФГБОУ ВО «ИжГТУ имени М.Т. Калашникова»",
     "БПОУ УР «Ижевский автотранспортный техникум»",
-    "ФГБОУ ВО «Глазовский государственный инженерно-педагогический университет имени В.Г. Короленко»",
-    "Сарапульский техникум машиностроения и информационных технологий"
+    "ФГБОУ ВО «Глазовский государственный инженерно-педагогический университет имени В. Г. Короленко»",
+    "Сарапульский техникум машиностроения и информационных технологий",
 ]
 ITEMS_PER_PAGE = 10
 
@@ -338,16 +256,17 @@ DISTRICTS_UNIVERSITIES = {
         "АНПОО СПО «Ижевский финансово-юридический колледж»",
         "БПОУ УР «Удмуртский республиканский социально-педагогический колледж»",
         "АПОУ УР «Строительный техникум»",
-        "Министерство юстиции Российской Федерации",
         "ФГБОУ ВО «Ижевская государственная медицинская академия»",
         "КПОУ УР «Республиканский музыкальный колледж»",
         "ФГБОУ ВО «Приволжский государственный университет путей сообщения»",
         "БПОУ УР «Ижевский индустриальный техникум имени Евгения Фёдоровича Драгунова»",
-        "Ижевский институт (филиал) ВГУЮ (РПА Минюста России)",
+        "Министерство юстиции Российской Федерации",
         "ФГБОУ ВО «Удмуртский государственный университет»",
-        "БПОУ УР «Ижевский автотранспортный техникум»",
         "ФГБОУ ВО «Удмуртский государственный аграрный университет»",
+        "Министерство юстиции Российской Федерации",
+        "Ижевский институт (филиал) ВГУЮ (РПА Минюста России)",
         "ФГБОУ ВО «Ижевский государственный технический университет имени М.Т. Калашникова»",
+        "БПОУ УР «Ижевский автотранспортный техникум»",
     ],
     "Воткинск": [
         "БПОУ УР «Воткинский промышленный техникум»",
@@ -360,11 +279,13 @@ DISTRICTS_UNIVERSITIES = {
         "АПОУ УР «Глазовский аграрно-промышленный техникум»",
         "БПОУ УР «Глазовский технический колледж»",
         "БПОУ УР «Глазовский политехнический колледж»",
-        "ФГБОУ ВО «Глазовский государственный инженерно-педагогический университет имени В. Г. Корененко»",
-        "Республиканский медицинский колледж имени Героя Советского Союза Ф.А. Пушиной, Глазовский филиал",
-        "ФГБОУ ВО «Глазовский государственный инженерно-педагогический университет имени В. Г. Короленко»",
-        "ФГБОУ ВО «Глазовский государственный инженерно-педагогический университет имени В.Г. Короленко»",
         "Глазовский инженерно-экономический институт(филиал) ФГБОУ ВО «ИжГТУ имени М.Т. Калашникова»",
+        "Глазовский инженерно-экономический институт(филиал) ФГБОУ ВО «ИжГТУ имени М.Т. Калашникова»",
+        "Глазовский инженерно-экономический институт(филиал) ФГБОУ ВО «ИжГТУ имени М.Т. Калашникова»",
+        "Республиканский медицинский колледж имени Героя Советского Союза Ф.А. Пушиной, Глазовский филиал",
+        "ФГБОУ ВО «Глазовский государственный инженерно-педагогический университет имени В. Г. Корененко»",
+        "ФГБОУ ВО «Глазовский государственный инженерно-педагогический университет имени В. Г. Короленко»",
+        "ФГБОУ ВО «Глазовский государственный инженерно-педагогический университет имени В. Г. Корененко»",
     ],
     "Можга": [
         "БПОУ УР «Ижевский промышленно-экономический колледж» в г. Можга",
@@ -380,19 +301,35 @@ DISTRICTS_UNIVERSITIES = {
         "БПОУ УР «Сарапульский колледж социально-педагогических технологий и сервиса»",
         "Сарапульский техникум машиностроения и информационных технологий",
     ],
-    "Алнаши": ["БПОУ УР «Асановский аграрно-технический техникум»"],
-    "Дебесы": ["БПОУ «Дебесский политехникум»"],
-    "Кез": ["Филиал БПОУ УР «Дебесский политехникум» п. Кез"],
+    "Алнаши": [
+        "БПОУ УР «Асановский аграрно-технический техникум»",
+    ],
+    "Дебесы": [
+        "БПОУ «Дебесский политехникум»",
+    ],
+    "Игра": [
+        "БПОУР «Игринский политехнический техникум»",
+    ],
+    "Сюмси": [
+        "БПОУ УР «Сюмсинский техникум лесного и сельского хозяйства»",
+    ],
+    "Кез": [
+        "Филиал БПОУ УР «Дебесский политехникум» п. Кез",
+    ],
     "Камбарка": [
         "ФГБОУ ВО «Ижевский государственный технический университет имени М.Т. Калашникова» Камбарский филиал",
         "Камбарский Машиностроительный Колледж (филиал)",
-        "Камбарский филиал ФГБОУ ВО «Ижевский государственный технический университет имени М.Т. Калашникова»",
         "Камбарский филиал ФГБОУ ВО «Ижевский государственный технический университет имени М.Т. Калашникова»Глазовский инженерно-экономический институт(филиал) ФГБОУ ВО «ИжГТУ имени М.Т. Калашникова»",
+        "ФГБОУ ВО «Ижевский государственный технический университет имени М.Т. Калашникова» Камбарский филиалГлазовский инженерно-экономический институт(филиал) ФГБОУ ВО «ИжГТУ имени М.Т. Калашникова»",
+        "ФГБОУ ВО «Ижевский государственный технический университет имени М.Т. Калашникова» Камбарский филиалГлазовский инженерно-экономический институт(филиал) ФГБОУ ВО «ИжГТУ имени М.Т. Калашникова»",
+        "Камбарский филиал ФГБОУ ВО «Ижевский государственный технический университет имени М.Т. Калашникова»",
     ],
-    "Игра": ["БПОУР «Игринский политехнический техникум»"],
-    "Сюмси": ["БПОУ УР «Сюмсинский техникум лесного и сельского хозяйства»"],
-    "Ува": ["БПОУ УР «Увинский профессиональный колледж»"],
-    "Яр": ["БПОУ УР «Ярский политехникум»"],
+    "Ува": [
+        "БПОУ УР «Увинский профессиональный колледж»",
+    ],
+    "Яр": [
+        "БПОУ УР «Ярский политехникум»",
+    ],
 }
 
 INSTITUTION_TO_DISTRICT = {}
@@ -547,30 +484,7 @@ MESSAGES = {
     ),
     "already_finished": (
         "✅ Вы уже заполнили анкету ранее. Если хотите пройти заново — нажмите кнопку ниже."
-    ),
-    "opt_out_done": (
-        "🔕 Готово: больше не будем присылать напоминания и рассылки.\n\n"
-        "Анкету можно продолжить в любой момент — просто ответьте на вопрос.\n\n"
-        "Передумаете — отправьте /подписаться."
-    ),
-    "opt_out_already": (
-        "🔕 Вы уже в списке «не беспокоить»: напоминания и рассылки вам не приходят.\n\n"
-        "Вернуть их можно командой /подписаться."
-    ),
-    "opt_out_resumed": (
-        "🔔 Готово: напоминания и рассылки снова будут приходить. "
-        "Спасибо, что остаётесь на связи!"
-    ),
-}
-
-OPT_OUT_COMMANDS = {
-    "🔕 не беспокоить", "/не беспокоить", "/не_беспокоить", "не беспокоить",
-    "отписаться", "/отписаться", "/отписка", "/стоп", "стоп", "/stop", "stop",
-    "/unsubscribe", "unsubscribe",
-}
-OPT_IN_COMMANDS = {
-    "🔔 вернуть рассылки", "/подписаться", "подписаться", "/вернуть рассылки",
-    "/вернуть_рассылки", "/subscribe", "subscribe",
+    )
 }
 
 EXPORT_HEADERS = {
@@ -593,12 +507,8 @@ def make_keyboard(kb_type):
     if kb_type == "start":
         return [{"type": "inline_keyboard", "payload": {"buttons": [[{"type": "message", "text": "Начать анкету"}]]}}]
     if kb_type == "restart":
-        return [{"type": "inline_keyboard", "payload": {"buttons": [
-            [{"type": "message", "text": "🔄 Пройти заново"}],
-            [{"type": "message", "text": "🔕 Не беспокоить"}],
-        ]}}]
+        return [{"type": "inline_keyboard", "payload": {"buttons": [[{"type": "message", "text": "🔄 Пройти заново"}]]}}]
     return None
-
 
 # ----------------- HTTP КЛИЕНТ MAX API -----------------
 async def api_send_message(session, chat_id, text, attachments=None, user_id=None):
@@ -625,38 +535,42 @@ async def api_send_message(session, chat_id, text, attachments=None, user_id=Non
             chunks.append(remaining[:split_pos])
             remaining = remaining[split_pos:].lstrip("\n")
 
-    last_status, last_body = 0, ""
     for i, chunk in enumerate(chunks):
         body = {"text": chunk}
         if attachments and i == len(chunks) - 1:
             body["attachments"] = attachments
         try:
             async with session.post(url, params=params, headers=headers, json=body) as resp:
-                last_status, last_body = resp.status, await resp.text()
+                resp_text = await resp.text()
                 if resp.status != 200:
-                    log.error("POST /messages -> %s: %s", resp.status, last_body)
+                    log.error("POST /messages -> %s: %s", resp.status, resp_text)
+                    if not user_id and "chat_id" in params:
+                        log.info("Пробую отправить через user_id=%s", chat_id)
+                        params2 = {"user_id": chat_id}
+                        async with session.post(url, params=params2, headers=headers, json=body) as resp2:
+                            resp2_text = await resp2.text()
+                            if resp2.status != 200:
+                                log.error("POST /messages (user_id) -> %s: %s", resp2.status, resp2_text)
+                            else:
+                                log.debug("Отправлено через user_id")
                 else:
                     log.debug("Сообщение отправлено, status=%s", resp.status)
         except Exception as e:
             log.error("Ошибка отправки: %s", e)
         if len(chunks) > 1:
             await asyncio.sleep(0.5)
-    return last_status, last_body
-
 
 async def api_get_updates(session, marker=None):
     params = {"limit": 100, "timeout": 30}
     if marker is not None:
         params["marker"] = marker
     headers = {"Authorization": MAX_TOKEN}
-    async with session.get(f"{BASE_URL}/updates", params=params, headers=headers,
-                           timeout=aiohttp.ClientTimeout(total=95)) as resp:
+    async with session.get(f"{BASE_URL}/updates", params=params, headers=headers, timeout=aiohttp.ClientTimeout(total=95)) as resp:
         resp_text = await resp.text()
         if resp.status != 200:
             log.error("GET /updates -> %s: %s", resp.status, resp_text)
             return {"updates": [], "marker": marker}
         return json.loads(resp_text)
-
 
 async def api_get_bot_info(session):
     """Получает информацию о боте — нужен user_id чтобы отличать свои сообщения от пользовательских."""
@@ -674,7 +588,6 @@ async def api_get_bot_info(session):
         log.error("Ошибка GET /me: %s", e)
     return None
 
-
 async def api_get_chat_messages(session, chat_id, count=5):
     """Получает последние сообщения из чата. Возвращает массив (новые первыми)."""
     headers = {"Authorization": MAX_TOKEN}
@@ -691,7 +604,6 @@ async def api_get_chat_messages(session, chat_id, count=5):
         log.debug("Ошибка GET /messages: %s", e)
         return []
 
-
 async def api_delete_webhook(session):
     headers = {"Authorization": MAX_TOKEN}
     try:
@@ -700,116 +612,20 @@ async def api_delete_webhook(session):
     except Exception as e:
         log.warning("delete_webhook: %s", e)
 
-
-async def api_get_upload_url(session, upload_type="file"):
-    """Шаг 1: просим у MAX URL для загрузки файла."""
-    headers = {"Authorization": MAX_TOKEN}
-    async with session.post(f"{BASE_URL}/uploads", params={"type": upload_type},
-                            headers=headers) as resp:
-        resp_text = await resp.text()
-        if resp.status != 200:
-            raise Exception(f"POST /uploads -> {resp.status}: {resp_text}")
-        return json.loads(resp_text)  # ожидаем {"url": "...", "token": "..."}
-
-
-def build_upload_ssl_context():
-    """Контекст для загрузки файлов: certifi + full_certs.pem (русские корни).
-
-    API platform-api2.max.ru подписан русской цепочкой (файл full_certs.pem),
-    а хост загрузки fu.oneme.ru — обычным публичным УЦ, корни которого есть
-    в certifi. Поэтому для загрузки объединяем оба источника.
-    """
-    ctx = ssl.create_default_context()
-    try:
-        ctx.load_verify_locations(cafile=certifi.where())
-    except Exception as e:
-        log.warning("certifi не загружен: %s", e)
-
-    certs_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "full_certs.pem")
-    if os.path.exists(certs_path):
-        try:
-            ctx.load_verify_locations(cafile=certs_path)
-        except Exception as e:
-            log.warning("full_certs.pem не загружен: %s", e)
-    else:
-        log.warning("full_certs.pem не найден — пойдём только на корнях certifi")
-
-    return ctx
-
-
 async def api_upload_file(session, file_path, filename):
-    """Шаг 2: заливаем файл на полученный URL и забираем токен.
-
-    Загрузка идёт на отдельный хост (fu.oneme.ru), поэтому используем
-    собственную сессию с объединённым набором корневых сертификатов.
-    """
-    info = await api_get_upload_url(session, "file")
-    upload_url = info.get("url")
-    if not upload_url:
-        raise Exception(f"В ответе /uploads нет url: {info}")
-
-    result = {}
-    body = ""
-    connector = aiohttp.TCPConnector(ssl=build_upload_ssl_context())
-    try:
-        async with aiohttp.ClientSession(connector=connector) as up_session:
-            with open(file_path, "rb") as f:
-                data = aiohttp.FormData()
-                data.add_field("data", f, filename=filename,
-                               content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-                async with up_session.post(upload_url, data=data) as resp:
-                    body = await resp.text()
-                    if resp.status not in (200, 201):
-                        raise Exception(f"Загрузка файла -> {resp.status}: {body}")
-                    try:
-                        result = json.loads(body)
-                    except Exception:
-                        result = {}
-    except aiohttp.ClientSSLError:
-        # Страховка: если цепочка всё же не собралась — повторяем без проверки
-        # сертификата, только для этого хоста загрузки.
-        log.warning("SSL-проверка хоста загрузки не прошла, повторяю без проверки")
-        conn_no_ssl = aiohttp.TCPConnector(ssl=False)
-        async with aiohttp.ClientSession(connector=conn_no_ssl) as up_session:
-            with open(file_path, "rb") as f:
-                data = aiohttp.FormData()
-                data.add_field("data", f, filename=filename,
-                               content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-                async with up_session.post(upload_url, data=data) as resp:
-                    body = await resp.text()
-                    if resp.status not in (200, 201):
-                        raise Exception(f"Загрузка файла -> {resp.status}: {body}")
-                    try:
-                        result = json.loads(body)
-                    except Exception:
-                        result = {}
-
-    token = result.get("token") or info.get("token")
-    if not token:
-        raise Exception(f"Токен не получен. /uploads: {info}, загрузка: {body[:200]}")
-    log.info("Файл загружен, token получен")
-    return token
-
+    headers = {"Authorization": MAX_TOKEN}
+    with open(file_path, "rb") as f:
+        data = aiohttp.FormData()
+        data.add_field("file", f, filename=filename)
+        async with session.post(f"{BASE_URL}/uploads?type=file", headers=headers, data=data) as resp:
+            result = await resp.json()
+            log.info("Upload result: %s", result)
+            return result
 
 # ----------------- ОТПРАВКА СООБЩЕНИЙ -----------------
 async def send_message(session, chat_id, message, keyboard_type=None, user_id=None):
     attachments = make_keyboard(keyboard_type)
     await api_send_message(session, chat_id, message, attachments, user_id)
-
-
-async def send_with_file_retry(session, chat_id, msg, attachments, user_id=None):
-    """Отправка сообщения с вложением: MAX иногда отвечает 400 attachment.not.ready,
-    если файл загружен только что. Повторяем с нарастающей паузой."""
-    for attempt in range(5):
-        status, body = await api_send_message(session, chat_id, msg, attachments, user_id=user_id)
-        if status == 200:
-            return True
-        if status == 400 and "attachment.not.ready" in body:
-            await asyncio.sleep(min(0.5 * (2 ** attempt), 5))
-            continue
-        return False
-    return False
-
 
 # ----------------- ВОПРОСЫ -----------------
 async def ask_university_page(session, chat_id, db_id, page, user_id=None):
@@ -828,7 +644,6 @@ async def ask_university_page(session, chat_id, db_id, page, user_id=None):
         message += f"\n\n{nav_text}"
     message += "\n\nВведите номер вашего учебного заведения."
     await send_message(session, chat_id, message, user_id=user_id)
-
 
 async def ask_step(session, chat_id, db_id, step_key, uni_page=0, user_id=None):
     if step_key == "institution":
@@ -857,7 +672,6 @@ async def ask_step(session, chat_id, db_id, step_key, uni_page=0, user_id=None):
     else:
         await send_message(session, chat_id, QUESTIONS[step_key], user_id=user_id)
 
-
 async def advance_step(session, chat_id, db_id, step_index, user_id=None):
     next_idx = step_index + 1
     if next_idx >= len(STEPS):
@@ -876,7 +690,6 @@ async def advance_step(session, chat_id, db_id, step_index, user_id=None):
         set_progress(db_id, next_idx, 0, 1)
         await ask_step(session, chat_id, db_id, STEPS[next_idx], user_id=user_id)
 
-
 # ----------------- ПАРСИНГ -----------------
 def validate_contact(text):
     text = text.strip()
@@ -892,7 +705,6 @@ def validate_contact(text):
         return True, text.lower()
     return False, None
 
-
 def parse_single_number(text, max_val):
     text = text.strip()
     if text.isdigit():
@@ -900,7 +712,6 @@ def parse_single_number(text, max_val):
         if 1 <= n <= max_val:
             return n
     return None
-
 
 def parse_multi_numbers(text, max_val):
     try:
@@ -911,7 +722,6 @@ def parse_multi_numbers(text, max_val):
         return nums
     except ValueError:
         return None
-
 
 # ----------------- ПОДСЧЁТ БАЛЛОВ -----------------
 def calculate_scores(row):
@@ -924,9 +734,9 @@ def calculate_scores(row):
         scores["employment"] = 0
     elif "ничего из вышеперечисленного" in emp:
         scores["employment"] = 1
-    elif "работаю временно (разовые подработки), не по специальности обучения" in emp:
-        scores["employment"] = 1
-
+    elif "Работаю временно (разовые подработки), не по специальности обучения" in emp:
+        scores ["employment"] = 1
+        
     tc = (row.get("target_contract") or "").lower()
     if "да" in tc and "нет" not in tc:
         scores["target_contract"] = 0
@@ -980,36 +790,573 @@ def calculate_scores(row):
     total = sum(v for v in scores.values())
     return scores, total
 
+# ----------------- ИСТОРИЯ РАБОТЫ (/работа) -----------------
+DISTRICT_SERVICE_KEYS = ("pkr_plan", "pkr_any", "pkr_full", "internship", "practice", "target_education")
+WORK_IMPORT_CHANNEL = "import"
+WORK_IMPORT_COMMANDS = {"/работа", "/работы", "/работа_файл", "/загрузить_работы", "/импорт_работ"}
+WORK_IMPORT_CONFIRM = {"загрузить", "загружай", "/загрузить", "подтверждаю", "да", "ок", "окей"}
+WORK_IMPORT_CANCEL = {"отмена", "отменить", "/отмена", "нет", "cancel"}
+WORK_IMPORT_MAX_FILE_MB = float(os.getenv("WORK_IMPORT_MAX_FILE_MB", "25"))
+WORK_IMPORT_MAX_ROWS = int(os.getenv("WORK_IMPORT_MAX_ROWS", "5000"))
+WORK_IMPORT_TEXT_LIMIT = 3800
 
-# ----------------- ВЫГРУЗКА -----------------
-def generate_xlsx(today_only=False):
+def _outreach_actions_for_users(user_ids):
+    user_ids = [u for u in user_ids if u is not None]
+    if not user_ids:
+        return {}
     conn = get_db()
-    c = conn.cursor(cursor_factory=RealDictCursor)
+    try:
+        c = conn.cursor()
+        c.execute("SELECT user_id, created_at, action FROM outreach_actions "
+                  "WHERE user_id = ANY(%s) ORDER BY created_at ASC, id ASC", (user_ids,))
+        rows = c.fetchall()
+    except Exception:
+        conn.rollback()
+        return {}
+    finally:
+        conn.close()
+    history = {}
+    for uid, created, action in rows:
+        when = created.strftime("%d.%m.%Y") if hasattr(created, "strftime") else str(created)
+        history.setdefault(uid, []).append(f"{when} {action}")
+    return history
 
-    if today_only:
-        today = date.today()
-        c.execute(
-            "SELECT a.* FROM answers a "
-            "LEFT JOIN progress p ON a.user_id = p.user_id "
-            "WHERE a.created_at::date = %s "
-            "ORDER BY p.started_at ASC NULLS FIRST",
-            (today,)
-        )
-    else:
-        c.execute(
-            "SELECT a.* FROM answers a "
-            "LEFT JOIN progress p ON a.user_id = p.user_id "
-            "ORDER BY p.started_at ASC NULLS FIRST"
-        )
+def _work_services_for_users(user_ids):
+    user_ids = [u for u in user_ids if u is not None]
+    if not user_ids:
+        return {}
+    conn = get_db()
+    try:
+        c = conn.cursor(cursor_factory=RealDictCursor)
+        c.execute("SELECT * FROM work_services WHERE user_id = ANY(%s)", (user_ids,))
+        rows = c.fetchall()
+    except Exception:
+        conn.rollback()
+        return {}
+    finally:
+        conn.close()
+    out = {}
+    for row in rows:
+        p = {k: row.get(k) for k in DISTRICT_SERVICE_KEYS if str(row.get(k) or "").strip()}
+        if p:
+            out[row.get("user_id")] = p
+    return out
 
-    rows = c.fetchall()
-    conn.close()
+def _yes_no_text(v):
+    t = str(v or "").strip().casefold()
+    if t.startswith("да"):
+        return "да"
+    if t.startswith("нет"):
+        return "нет"
+    return str(v or "").strip()
+
+def _message_documents(attachments):
+    docs = []
+    for att in attachments or []:
+        if not isinstance(att, dict):
+            continue
+        if att.get("type") == "file":
+            p = att.get("payload") or att.get("file") or {}
+            url = p.get("url") or p.get("download_url")
+            docs.append({"url": url, "token": p.get("token"),
+                         "filename": p.get("filename") or p.get("title") or "файл",
+                         "size": p.get("size")})
+    return docs
+
+async def _download_max_document(session, doc):
+    if doc.get("size") and float(doc["size"]) > WORK_IMPORT_MAX_FILE_MB * 1024 * 1024:
+        raise RuntimeError(f"файл больше {WORK_IMPORT_MAX_FILE_MB:.0f} МБ")
+    url = doc.get("url")
+    if not url and doc.get("token"):
+        url = f"{BASE_URL}/files/{doc['token']}"
+    if not url:
+        raise RuntimeError("MAX не отдал ссылку на файл")
+    headers = {"Authorization": MAX_TOKEN}
+    async with session.get(url, headers=headers,
+                           timeout=aiohttp.ClientTimeout(total=120)) as resp:
+        if resp.status != 200:
+            raise RuntimeError(f"загрузка файла -> HTTP {resp.status}")
+        return doc.get("filename") or "файл", await resp.read()
+
+def _save_work_draft(admin_id, draft):
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        c.execute(
+            "INSERT INTO work_import_drafts (admin_id, source, payload, created_at) "
+            "VALUES (%s,%s,%s, now()) ON CONFLICT (admin_id) DO UPDATE SET "
+            "source=EXCLUDED.source, payload=EXCLUDED.payload, created_at=now()",
+            (admin_id, draft.get("source") or "", json.dumps(draft, ensure_ascii=False))
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+def _get_work_draft(admin_id):
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        c.execute("SELECT source, payload FROM work_import_drafts WHERE admin_id=%s", (admin_id,))
+        row = c.fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return None
+    try:
+        draft = json.loads(row[1] or "{}")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(draft, dict):
+        return None
+    draft["source"] = row[0] or draft.get("source") or ""
+    draft.setdefault("rows", [])
+    return draft
+
+def _clear_work_draft(admin_id):
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        c.execute("DELETE FROM work_import_drafts WHERE admin_id=%s", (admin_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+def _answer_candidates():
+    conn = get_db()
+    try:
+        c = conn.cursor(cursor_factory=RealDictCursor)
+        c.execute("SELECT user_id, fio, institution, contacts FROM answers")
+        return [dict(r) for r in c.fetchall()]
+    finally:
+        conn.close()
+
+def _prepare_work_rows(raw_rows):
+    matched = work_import.match_rows(raw_rows, _answer_candidates())
+    return matched[:WORK_IMPORT_MAX_ROWS]
+
+def _short(text, limit=70):
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+def _work_row_summary(row, limit=70):
+    parts = []
+    action = " ".join(str(row.get("action") or "").split())
+    if action:
+        parts.append(action)
+    services = row.get("services") or {}
+    if services:
+        parts.append("; ".join(f"{work_import.SERVICE_TITLES.get(k, k)}: {v}" for k, v in services.items()))
+    return _short("; ".join(parts), limit)
+
+def _work_import_preview(draft, added=None):
+    rows = draft.get("rows") or []
+    counts = work_import.count_statuses(rows)
+    ready = work_import.ready_rows(rows)
+    lines = ["📥 Предпросмотр загрузки истории работы", ""]
+    if draft.get("source"):
+        lines.append(f"• Источник: {_short(draft['source'], 60)}")
+    if added is not None:
+        lines.append(f"• Добавлено строк в этом сообщении: {added}")
+    lines.append(f"• Строк прочитано: {len(rows)}")
+    lines.append(f"• Нашли студента: {len(ready)}")
+    ws_count = sum(1 for r in ready if r.get("services"))
+    if ws_count:
+        lines.append(f"• С отметками ПКР/сервисов: {ws_count}")
+    for status, title in (
+        ("ambiguous", "Однофамильцы, угадывать не буду"),
+        ("not_found", "Студент не найден"),
+        ("empty_action", "Работа не заполнена"),
+        ("no_student", "Не понятно, о ком речь"),
+    ):
+        if counts.get(status):
+            lines.append(f"• {title}: {counts[status]}")
+    examples = ready[:8]
+    if examples:
+        lines += ["", "Что запишу (примеры):"]
+        lines += [f"• {_short(r.get('matched_fio') or r.get('fio'), 42)} — {_work_row_summary(r, 60)}" for r in examples]
+    problems = [r for r in rows if r.get("status") in ("not_found", "ambiguous")][:10]
+    if problems:
+        lines += ["", "Проверьте руками:"]
+        for row in problems:
+            if row.get("status") == "ambiguous":
+                variants = "; ".join(_short(v, 40) for v in (row.get("candidates") or []))
+                lines.append(f"• {_short(row.get('fio'), 40)} — однофамильцы: {variants}")
+            else:
+                lines.append(f"• {_short(row.get('fio'), 40)} — не найден")
+    lines += ["", f"Отправьте «загрузить», чтобы записать {len(ready)} записей, или «отмена»."]
+    message = "\n".join(lines)
+    if len(message) > WORK_IMPORT_TEXT_LIMIT:
+        message = message[:WORK_IMPORT_TEXT_LIMIT - 1] + "…"
+    return message
+
+def _work_row_key(row):
+    return (
+        tuple(str(row.get(f) or "").strip().casefold()
+              for f in ("fio", "contacts", "institution", "action"))
+        + (tuple(sorted((str(k), str(v or "").strip().casefold())
+                        for k, v in (row.get("services") or {}).items())),)
+    )
+
+def _work_import_help_text():
+    return (
+        "📥 Загрузка истории работы («Какая работа проведена»)\n\n"
+        "1. Отправьте «/работа», затем пришлите файл .xlsx/.xlsm/.csv с колонками "
+        "«ФИО» и «Какая работа проведена». «Контакты», «Учебное заведение», "
+        "«Дата работы» помогут развести однофамильцев. Колонки ПКР/сервисов "
+        "(«да/нет») тоже прочитаются и вернутся в выгрузках.\n"
+        "2. Можно текстом: ФИО | Учебное заведение | что сделано (по строке на человека).\n"
+        "3. Я покажу предпросмотр, затем отправьте «загрузить» или «отмена».\n\n"
+        "Старые записи не меняются: история только дописывается."
+    )
+
+def _work_import_from_file(admin_id, title, data):
+    try:
+        rows, meta = work_import.parse_file(title, data)
+    except Exception as exc:
+        log.warning("Загрузка работы: файл %r не разобран (%s)", title, exc)
+        return f"Не смог прочитать файл «{_short(title, 40)}»: {exc}\n\n" + _work_import_help_text()
+    if not rows:
+        return f"«{_short(title, 40)}»: строк с ФИО не нашлось.\n\n" + _work_import_help_text()
+    if not meta.get("work_filled"):
+        return (f"«{_short(title, 40)}»: колонки «Какая работа проведена» и "
+                f"ПКР/сервисов пустые (строк: {len(rows)}).")
+    new_draft = {"mode": "awaiting", "source": title, "rows": _prepare_work_rows(rows)}
+    _save_work_draft(admin_id, new_draft)
+    log.info("Загрузка работы (MAX): admin=%s файл=%r строк=%s",
+             admin_id, title, len(new_draft["rows"]))
+    return _work_import_preview(new_draft)
+
+def _work_import_from_text(admin_id, text, draft):
+    raw_rows = work_import.rows_from_text(text)
+    if not raw_rows:
+        return ("Не увидел строк вида «ФИО | что сделано». Пример:\n"
+                "Иванов Иван Иванович | отправлено письмо в техникум\n\n"
+                "Или пришлите файл .xlsx/.csv. " + _work_import_help_text())
+    rows = list((draft or {}).get("rows") or [])
+    seen = {_work_row_key(r) for r in rows}
+    added = 0
+    for row in _prepare_work_rows(raw_rows):
+        key = _work_row_key(row)
+        if key in seen:
+            continue
+        seen.add(key)
+        rows.append(row)
+        added += 1
+    new_draft = {"mode": "awaiting",
+                 "source": (draft or {}).get("source") or "строки из MAX",
+                 "rows": rows[:WORK_IMPORT_MAX_ROWS]}
+    _save_work_draft(admin_id, new_draft)
+    return _work_import_preview(new_draft, added=added)
+
+def _apply_work_import(draft):
+    ready = work_import.ready_rows(draft.get("rows") or [])[:WORK_IMPORT_MAX_ROWS]
+    if not ready:
+        return 0, 0
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        user_ids = sorted({row["user_id"] for row in ready})
+        c.execute("SELECT user_id, action FROM outreach_actions WHERE user_id = ANY(%s)", (user_ids,))
+        existing = {(u, str(a or "").strip().casefold()) for u, a in c.fetchall()}
+        current_services = {}
+        services_available = True
+        try:
+            c.execute(
+                "SELECT user_id, pkr_plan, pkr_any, pkr_full, internship, practice, "
+                "target_education FROM work_services WHERE user_id = ANY(%s)", (user_ids,)
+            )
+            for rec in c.fetchall():
+                current_services[rec[0]] = {
+                    k: str(v or "").strip().casefold()
+                    for k, v in zip(DISTRICT_SERVICE_KEYS, rec[1:])
+                }
+        except Exception:
+            services_available = False
+            conn.rollback()
+        inserts, duplicates = [], 0
+        service_updates, service_inserts, service_duplicates = {}, 0, 0
+        for row in ready:
+            action = str(row.get("action") or "").strip()
+            services = {k: str(v or "").strip()
+                        for k, v in (row.get("services") or {}).items() if str(v or "").strip()}
+            if services and services_available:
+                service_updates.setdefault(row["user_id"], {}).update(services)
+                cur = current_services.get(row["user_id"], {})
+                if any(cur.get(k) != v.casefold() for k, v in services.items()):
+                    service_inserts += 1
+                elif not action:
+                    service_duplicates += 1
+            if not action:
+                continue
+            key = (row["user_id"], action.casefold())
+            if key in existing:
+                duplicates += 1
+                continue
+            existing.add(key)
+            inserts.append((row["user_id"], row.get("city"), WORK_IMPORT_CHANNEL, action,
+                            row.get("date") or None))
+        if inserts:
+            c.executemany(
+                "INSERT INTO outreach_actions (user_id, city, channel, action, created_at) "
+                "VALUES (%s,%s,%s,%s, COALESCE(%s::timestamp, now()))", inserts
+            )
+        if services_available:
+            for user_id, services in service_updates.items():
+                values = [services.get(k) for k in DISTRICT_SERVICE_KEYS]
+                c.execute(
+                    "INSERT INTO work_services "
+                    "(user_id, pkr_plan, pkr_any, pkr_full, internship, practice, "
+                    "target_education, updated_at) VALUES (%s,%s,%s,%s,%s,%s,%s, now()) "
+                    "ON CONFLICT (user_id) DO UPDATE SET "
+                    "pkr_plan=COALESCE(EXCLUDED.pkr_plan, work_services.pkr_plan), "
+                    "pkr_any=COALESCE(EXCLUDED.pkr_any, work_services.pkr_any), "
+                    "pkr_full=COALESCE(EXCLUDED.pkr_full, work_services.pkr_full), "
+                    "internship=COALESCE(EXCLUDED.internship, work_services.internship), "
+                    "practice=COALESCE(EXCLUDED.practice, work_services.practice), "
+                    "target_education=COALESCE(EXCLUDED.target_education, "
+                    "work_services.target_education), updated_at=now()",
+                    (user_id, *values)
+                )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    return len(inserts) + service_inserts, duplicates + service_duplicates
+
+async def _handle_work_import_command(session, chat_id, db_id, text, text_lower,
+                                      normalized, attachments, user_id=None):
+    """Диалог загрузки истории работы. True — сообщение обработано здесь."""
+    is_admin = abs(db_id) in ADMIN_IDS
+    documents = _message_documents(attachments)
+
+    if work_import is None:
+        if text_lower.split(maxsplit=1)[0] in WORK_IMPORT_COMMANDS:
+            await send_message(
+                session, chat_id,
+                "⚠️ Загрузка истории работы недоступна: на сервере нет work_import.py."
+                if is_admin else MESSAGES["admin_only"], user_id=user_id,
+            )
+            return True
+        return False
+
+    if not is_admin:
+        if text_lower.split(maxsplit=1)[0] in WORK_IMPORT_COMMANDS:
+            await send_message(session, chat_id, MESSAGES["admin_only"], user_id=user_id)
+            return True
+        return False
+
+    head = text.strip().split(maxsplit=1)[0].lower() if text.strip() else ""
+    draft = _get_work_draft(db_id)
+
+    if documents:
+        if draft is not None or head in WORK_IMPORT_COMMANDS:
+            reply = None
+            for doc in documents:
+                try:
+                    title, data = await _download_max_document(session, doc)
+                except Exception as exc:
+                    log.warning("Загрузка работы (MAX): не скачал %r (%s)", doc.get("filename"), exc)
+                    reply = f"Не смог скачать файл: {exc}"
+                    break
+                reply = _work_import_from_file(db_id, title, data)
+                break
+            await send_message(session, chat_id, reply, user_id=user_id)
+            return True
+        await send_message(
+            session, chat_id,
+            "Файл получил, но сейчас я не жду загрузку. Отправьте «/работа» и пришлите файл ещё раз.",
+            user_id=user_id,
+        )
+        return True
+
+    if head in WORK_IMPORT_COMMANDS:
+        rest = text.strip().split(maxsplit=1)
+        tail = rest[1].strip() if len(rest) > 1 else ""
+        if tail:
+            reply = _work_import_from_text(db_id, tail, draft)
+            await send_message(session, chat_id, reply, user_id=user_id)
+            return True
+        _save_work_draft(db_id, {"mode": "awaiting", "source": "", "rows": []})
+        await send_message(session, chat_id, _work_import_help_text(), user_id=user_id)
+        return True
+
+    if draft is not None and draft.get("rows"):
+        if normalized in WORK_IMPORT_CONFIRM:
+            try:
+                inserted, duplicates = _apply_work_import(draft)
+            except Exception:
+                log.exception("Не удалось записать историю работы admin=%s", db_id)
+                await send_message(
+                    session, chat_id,
+                    "Не получилось записать: ошибка базы. Черновик сохранил, попробуйте ещё раз.",
+                    user_id=user_id,
+                )
+                return True
+            counts = work_import.count_statuses(draft.get("rows") or [])
+            _clear_work_draft(db_id)
+            report = ["✅ История работы записана.", f"• Новых записей: {inserted}"]
+            if duplicates:
+                report.append(f"• Пропущено как уже записанное: {duplicates}")
+            if counts.get("not_found"):
+                report.append(f"• Студент не найден: {counts['not_found']} (не записаны)")
+            if counts.get("ambiguous"):
+                report.append(f"• Однофамильцы: {counts['ambiguous']} (не записаны)")
+            report += ["", "Смотреть колонку «Какая работа проведена»: «/Ижевск» или «/выгрузить»."]
+            log.info("Загрузка работы (MAX): admin=%s записано=%s дублей=%s",
+                     db_id, inserted, duplicates)
+            await send_message(session, chat_id, "\n".join(report), user_id=user_id)
+            return True
+        if normalized in WORK_IMPORT_CANCEL:
+            _clear_work_draft(db_id)
+            await send_message(session, chat_id, "Отменил: ничего не записал.", user_id=user_id)
+            return True
+
+    if draft is not None and text and not text_lower.startswith("/") \
+            and normalized not in ("начать анкету", "🔄 пройти заново"):
+        reply = _work_import_from_text(db_id, text, draft)
+        await send_message(session, chat_id, reply, user_id=user_id)
+        return True
+
+    return False
+
+# __WORK5__
+
+# ----------------- ГОРОД / ПЕРИОД / ВЫГРУЗКА -----------------
+BROADCAST_CITY_ALIASES = {
+    "ижевск": "Ижевск", "воткинск": "Воткинск", "глазов": "Глазов",
+    "можга": "Можга", "сарапул": "Сарапул", "алнаши": "Алнаши",
+    "дебесы": "Дебесы", "игра": "Игра", "сюмси": "Сюмси",
+    "кез": "Кез", "камбарка": "Камбарка", "ува": "Ува", "яр": "Яр",
+}
+
+_EXPORT_DATE_TOKEN_RE = re.compile(
+    r"(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)"
+    r"|(?<!\d)(\d{1,2})[.\-/](\d{1,2})(?:[.\-/](\d{2,4}))?(?!\d)"
+)
+
+def _export_date_from_token(tok):
+    tok = (tok or "").strip().strip(",;.:")
+    try:
+        m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", tok)
+        if m:
+            return date(*map(int, m.groups()))
+        m = re.fullmatch(r"(\d{1,2})[.\-/](\d{1,2})(?:[.\-/](\d{2,4}))?", tok)
+        if m:
+            day, mon, y = m.groups()
+            year = date.today().year if y is None else int(y)
+            if year < 100:
+                year += 2000
+            return date(year, int(mon), int(day))
+    except ValueError:
+        return None
+    return None
+
+def _parse_export_period(text):
+    norm = " ".join((text or "").lower().replace("ё", "е").split())
+    found = []
+    for m in _EXPORT_DATE_TOKEN_RE.finditer(norm):
+        p = _export_date_from_token(m.group(0))
+        if p is None:
+            raise ValueError(f"некорректная дата «{m.group(0)}»")
+        found.append(p)
+    if found:
+        if len(found) > 2:
+            raise ValueError("укажите одну дату или период из двух дат")
+        return (found[0], found[-1]) if found[0] <= found[-1] else (found[-1], found[0])
+    words = set(re.findall(r"[а-я]+", norm))
+    today = date.today()
+    if "сегодня" in words:
+        return today, today
+    if "вчера" in words:
+        return today - timedelta(days=1), today - timedelta(days=1)
+    if "позавчера" in words:
+        return today - timedelta(days=2), today - timedelta(days=2)
+    return None
+
+def _period_label(df, dt):
+    if not df or not dt:
+        return None
+    return df.strftime("%d.%m.%Y") if df == dt else f"{df.strftime('%d.%m.%Y')}–{dt.strftime('%d.%m.%Y')}"
+
+def _resolve_city(raw):
+    key = " ".join((raw or "").strip().lower().split())
+    if not key:
+        return None
+    for city in DISTRICTS_UNIVERSITIES:
+        if city.lower() == key:
+            return city
+    return BROADCAST_CITY_ALIASES.get(key)
+
+def _city_from_export_command(text):
+    parts = (text or "").strip().split(maxsplit=1)
+    if not parts:
+        return None
+    head = parts[0].lstrip("/").strip().lower()
+    if head in ("город", "выгрузить_город", "export_city", "город_выгрузка"):
+        if len(parts) < 2:
+            return None
+        rest = _EXPORT_DATE_TOKEN_RE.sub(" ", parts[1])
+        rest = re.sub(r"(?i)\b(?:за|с|по|до|сегодня|вчера|позавчера|период)\b", " ", rest)
+        rest = " ".join(rest.split()).strip(" -—–")
+        return _resolve_city(rest) if rest else None
+    if head in ("рассылка_город", "рассылка"):
+        return None
+    return _resolve_city(head)
+
+def _is_city_export_command(text):
+    parts = (text or "").strip().split(maxsplit=1)
+    if not parts:
+        return False
+    head = parts[0].lstrip("/").strip().lower()
+    if not head:
+        return False
+    if head in ("город", "выгрузить_город", "export_city", "город_выгрузка"):
+        return bool(parts[1].strip()) if len(parts) > 1 else False
+    if head in ("рассылка_город", "рассылка"):
+        return False
+    return _resolve_city(head) is not None
+
+def _city_export_help_text():
+    cities = ", ".join(f"/{n}" for n in DISTRICTS_UNIVERSITIES)
+    return ("📊 Выгрузка по городу\n\nОтправьте «/Ижевск» (или другой город) — файл "
+            "с анкетами этого города и колонкой «Какая работа проведена».\n\n"
+            "Можно указать период: «/Ижевск 01.10.2026-15.10.2026».\n\n"
+            f"Города: {cities}.")
+
+def _fetch_answers(today_only=False, city=None, date_from=None, date_to=None):
+    conn = get_db()
+    try:
+        c = conn.cursor(cursor_factory=RealDictCursor)
+        q = "SELECT a.* FROM answers a LEFT JOIN progress p ON a.user_id = p.user_id"
+        params = []
+        if date_from and date_to:
+            q += " WHERE a.created_at::date BETWEEN %s AND %s"
+            params += [date_from, date_to]
+        elif today_only:
+            q += " WHERE a.created_at::date = %s"
+            params.append(date.today())
+        q += " ORDER BY p.started_at ASC NULLS FIRST"
+        c.execute(q, params)
+        rows = c.fetchall()
+    finally:
+        conn.close()
+    rows = [dict(r) for r in rows]
+    if city:
+        insts = set(DISTRICTS_UNIVERSITIES.get(city, []))
+        rows = [r for r in rows if (r.get("institution") or "") in insts]
+    return rows
+
+def generate_xlsx(today_only=False, city=None, date_from=None, date_to=None):
+    rows = _fetch_answers(today_only, city=city, date_from=date_from, date_to=date_to)
 
     if not rows:
         return None, None
 
     from openpyxl import Workbook
-    from openpyxl.styles import Font, Alignment, PatternFill
+    from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
+    from openpyxl.utils import get_column_letter
 
     wb = Workbook()
 
@@ -1053,6 +1400,7 @@ def generate_xlsx(today_only=False):
         "Получивший сервис «Подбор стажировки», (да/нет)",
         "Получивший сервис «Подбор практики», (да/нет)",
         "Получивший сервис «Целевое обучение», (да/нет)",
+        "Какая работа проведена",
     ]
 
     score_keys = [
@@ -1061,7 +1409,9 @@ def generate_xlsx(today_only=False):
         "interview", "special_status", "military",
     ]
 
-    def write_score_sheet(workbook, sheet_name, sheet_rows):
+    def write_score_sheet(workbook, sheet_name, sheet_rows, actions=None, services=None):
+        actions = actions or {}
+        services = services or {}
         ws2 = workbook.create_sheet(title=sheet_name)
         for col_idx, h in enumerate(district_headers, start=1):
             cell = ws2.cell(row=1, column=col_idx, value=h)
@@ -1082,6 +1432,15 @@ def generate_xlsx(today_only=False):
             total_cell = ws2.cell(row=row_idx, column=14, value=total)
             total_cell.font = bold_font
             total_cell.fill = total_fill
+            person_services = services.get(r.get("user_id")) or {}
+            for offset, skey in enumerate(DISTRICT_SERVICE_KEYS):
+                v = _yes_no_text(person_services.get(skey))
+                if v:
+                    ws2.cell(row=row_idx, column=15 + offset, value=v)
+            history = actions.get(r.get("user_id")) or []
+            if history:
+                ac = ws2.cell(row=row_idx, column=21, value="\n".join(history))
+                ac.alignment = Alignment(vertical="top", wrap_text=True)
             row_idx += 1
         for col_idx in range(1, len(district_headers) + 1):
             col_letter = ws2.cell(row=1, column=col_idx).column_letter
@@ -1092,37 +1451,55 @@ def generate_xlsx(today_only=False):
                     max_len = max(max_len, len(str(val)))
             ws2.column_dimensions[col_letter].width = min(max_len + 2, 50)
 
+    all_user_ids = [r.get("user_id") for r in rows]
+    actions_map = _outreach_actions_for_users(all_user_ids)
+    services_map = _work_services_for_users(all_user_ids)
+
     for district_name in DISTRICTS_UNIVERSITIES:
         district_rows = [r for r in rows if INSTITUTION_TO_DISTRICT.get(r.get("institution")) == district_name]
         if district_rows:
-            write_score_sheet(wb, district_name, district_rows)
+            write_score_sheet(wb, district_name, district_rows, actions_map, services_map)
 
     other_rows = [r for r in rows if r.get("institution") and INSTITUTION_TO_DISTRICT.get(r.get("institution")) is None]
     if other_rows:
-        write_score_sheet(wb, "Прочие", other_rows)
+        write_score_sheet(wb, "Прочие", other_rows, actions_map, services_map)
 
     fname = "survey_export_max.xlsx"
     wb.save(fname)
     return fname, rows
 
-
-async def export_to_max(session, chat_id, today_only=False, user_id=None):
-    fname, rows = generate_xlsx(today_only=today_only)
+async def export_to_max(session, chat_id, today_only=False, user_id=None,
+                        city=None, date_from=None, date_to=None):
+    fname, rows = generate_xlsx(today_only=today_only, city=city,
+                                date_from=date_from, date_to=date_to)
 
     if not rows:
-        if today_only:
-            await send_message(session, chat_id, MESSAGES["no_data_today"], user_id=user_id)
+        label = _period_label(date_from, date_to)
+        if city:
+            txt = (f"В «{city}» нет анкет за {label}." if label
+                   else f"В «{city}» нет анкет для выгрузки.")
+        elif label:
+            txt = f"За {label} анкет для выгрузки нет."
         else:
-            await send_message(session, chat_id, MESSAGES["no_data"], user_id=user_id)
+            txt = MESSAGES["no_data_today"] if today_only else MESSAGES["no_data"]
+        await send_message(session, chat_id, txt, user_id=user_id)
         return
 
     try:
-        if today_only:
+        label = _period_label(date_from, date_to)
+        if city:
+            file_title = f"{city} — выгрузка" + (f" за {label}" if label else "") + ".xlsx"
+        elif label:
+            file_title = f"Выгрузка за {label}.xlsx"
+        elif today_only:
             file_title = f"Выгрузка за {date.today().strftime('%d.%m.%Y')}.xlsx"
         else:
             file_title = "Выгрузка анкет.xlsx"
 
-        file_token = await api_upload_file(session, fname, file_title)
+        result = await api_upload_file(session, fname, file_title)
+        if "token" not in result:
+            raise Exception(f"Нет token в ответе: {result}")
+        file_token = result["token"]
         attachments = [{"type": "file", "payload": {"token": file_token}}]
 
         sheet_list = []
@@ -1135,7 +1512,14 @@ async def export_to_max(session, chat_id, today_only=False, user_id=None):
             sheet_list.append(f"  • «Прочие» — {len(other_rows)} чел.")
         sheets_text = "\n".join(sheet_list) if sheet_list else ""
 
-        if today_only:
+        if city:
+            header = f"📊 Выгрузка анкет по городу «{city}»"
+            if label:
+                header += f" за {label}"
+            header += ":\n\n"
+        elif label:
+            header = f"📊 Выгрузка анкет за {label}:\n\n"
+        elif today_only:
             header = f"📊 Выгрузка анкет за сегодня ({date.today().strftime('%d.%m.%Y')}):\n\n"
         else:
             header = "📊 Вот полная выгрузка анкет:\n\n"
@@ -1143,14 +1527,12 @@ async def export_to_max(session, chat_id, today_only=False, user_id=None):
         msg = (
             f"{header}"
             "• Лист «Анкеты» — полные ответы, отсортированы по времени (новые внизу)\n"
-            "• Листы по районам — ФИО, учебное заведение, контакты, баллы и сумма:\n\n"
+            "• Листы по районам — ФИО, учебное заведение, контакты, баллы, сумма и колонка «Какая работа проведена»:\n\n"
             f"{sheets_text}\n\n"
             f"Всего анкет: {len(rows)}"
         )
 
-        sent = await send_with_file_retry(session, chat_id, msg, attachments, user_id=user_id)
-        if not sent:
-            raise Exception("MAX не принял сообщение с вложением (см. лог выше)")
+        await api_send_message(session, chat_id, msg, attachments, user_id)
 
     except Exception as e:
         log.error("Ошибка загрузки .xlsx: %s", e)
@@ -1185,66 +1567,63 @@ async def export_to_max(session, chat_id, today_only=False, user_id=None):
         if os.path.exists(fname):
             os.remove(fname)
 
-
 # ----------------- ОСНОВНАЯ ЛОГИКА -----------------
-async def handle_message(session, chat_id, db_id, text, user_id=None):
+async def handle_message(session, chat_id, db_id, text, user_id=None, attachments=None):
     log.info("handle_message: chat_id=%s, db_id=%s, text=%r", chat_id, db_id, text[:50])
 
     text_lower = text.lower()
-    normalized = " ".join(text_lower.split())
+    _normalized = " ".join(text.strip().lower().split())
 
-    # Запоминаем адрес в MAX — по нему VK-бот потом шлёт рассылку в MAX.
-    # Делаем это до любых команд: человек мог написать «/start» или кнопку.
-    fio = None
-    if abs(db_id) not in ADMIN_IDS:
-        conn = get_db()
+    # --- /работа: диалог загрузки истории работы (файл/текст/подтверждение) ---
+    if await _handle_work_import_command(session, chat_id, db_id, text, text_lower,
+                                         _normalized, attachments, user_id=user_id):
+        return
+
+    # --- /отчет: заглушка (нет справочника формы) ---
+    if text_lower.startswith("/отчет") or text_lower.startswith("/отчёт"):
+        if abs(db_id) in ADMIN_IDS:
+            await send_message(
+                session, chat_id,
+                "⚠️ Отчёт по форме пока недоступен: не задан справочник REPORT_FORM_ROWS.",
+                user_id=user_id,
+            )
+        else:
+            await send_message(session, chat_id, MESSAGES["admin_only"], user_id=user_id)
+        return
+
+    # --- /Ижевск, /город Ижевск [период] ---
+    if _is_city_export_command(text):
+        if abs(db_id) in ADMIN_IDS:
+            city = _city_from_export_command(text)
+            if city is None:
+                await send_message(session, chat_id, _city_export_help_text(), user_id=user_id)
+                return
+            try:
+                period = _parse_export_period(text)
+            except ValueError as exc:
+                await send_message(session, chat_id, f"Не понял период: {exc}", user_id=user_id)
+                return
+            date_from, date_to = (period if period else (None, None))
+            await export_to_max(session, chat_id, user_id=user_id, city=city,
+                                date_from=date_from, date_to=date_to)
+        else:
+            await send_message(session, chat_id, MESSAGES["admin_only"], user_id=user_id)
+        return
+
+    # --- /export, /export today, /выгрузить [период] ---
+    if text_lower.startswith("/export") or text_lower.startswith("/выгрузить"):
+        if abs(db_id) not in ADMIN_IDS:
+            await send_message(session, chat_id, MESSAGES["admin_only"], user_id=user_id)
+            return
+        today_only = "today" in text_lower or "сегодня" in text_lower
         try:
-            c = conn.cursor()
-            c.execute("SELECT fio FROM answers WHERE user_id=%s", (db_id,))
-            row = c.fetchone()
-            fio = row[0] if row and row[0] else None
-        finally:
-            conn.close()
-    register_max_contact(
-        db_id,
-        chat_id=abs(int(chat_id)) if chat_id else None,
-        user_id=abs(int(user_id)) if user_id else None,
-        fio=fio,
-    )
-
-    # «Не беспокоить» и возврат в рассылки — до остальных команд.
-    if normalized in OPT_OUT_COMMANDS:
-        newly = register_opt_out(db_id)
-        log.info("MAX: команда «не беспокоить» db_id=%s new=%s", db_id, newly)
-        await send_message(
-            session, chat_id,
-            MESSAGES["opt_out_done"] if newly else MESSAGES["opt_out_already"],
-            user_id=user_id
-        )
-        return
-
-    if normalized in OPT_IN_COMMANDS:
-        restored = unregister_opt_out(db_id)
-        log.info("MAX: возврат в рассылки db_id=%s restored=%s", db_id, restored)
-        await send_message(session, chat_id, MESSAGES["opt_out_resumed"], user_id=user_id)
-        return
-
-    if text_lower in ["/export", "/выгрузить"]:
-        log.info("Проверка админки: abs(db_id)=%s, ADMIN_IDS=%s, вход=%s",
-                 abs(db_id), ADMIN_IDS, abs(db_id) in ADMIN_IDS)
-        if abs(db_id) in ADMIN_IDS:
-            await export_to_max(session, chat_id, today_only=False, user_id=user_id)
-        else:
-            await send_message(session, chat_id, MESSAGES["admin_only"], user_id=user_id)
-        return
-
-    if text_lower in ["/export today", "/выгрузить сегодня", "/выгрузить_сегодня"]:
-        log.info("Проверка админки: abs(db_id)=%s, ADMIN_IDS=%s, вход=%s",
-                 abs(db_id), ADMIN_IDS, abs(db_id) in ADMIN_IDS)
-        if abs(db_id) in ADMIN_IDS:
-            await export_to_max(session, chat_id, today_only=True, user_id=user_id)
-        else:
-            await send_message(session, chat_id, MESSAGES["admin_only"], user_id=user_id)
+            period = _parse_export_period(text)
+        except ValueError as exc:
+            await send_message(session, chat_id, f"Не понял период: {exc}", user_id=user_id)
+            return
+        date_from, date_to = (period if period else (None, None))
+        await export_to_max(session, chat_id, today_only=today_only, user_id=user_id,
+                            date_from=date_from, date_to=date_to)
         return
 
     if text_lower == "/restart":
@@ -1255,15 +1634,6 @@ async def handle_message(session, chat_id, db_id, text, user_id=None):
     if text == "🔄 Пройти заново":
         set_progress(db_id, 0, 0, 0)
         await send_message(session, chat_id, MESSAGES["welcome"], keyboard_type="start", user_id=user_id)
-        return
-
-    if normalized == "🔕 не беспокоить":
-        newly = register_opt_out(db_id)
-        await send_message(
-            session, chat_id,
-            MESSAGES["opt_out_done"] if newly else MESSAGES["opt_out_already"],
-            user_id=user_id
-        )
         return
 
     step_index, uni_page, started = get_progress(db_id)
@@ -1359,7 +1729,6 @@ async def handle_message(session, chat_id, db_id, text, user_id=None):
     save_answer(db_id, STEP_TO_DB[step_key], text)
     await advance_step(session, chat_id, db_id, step_index, user_id)
 
-
 # ----------------- ОБРАБОТКА СОБЫТИЙ -----------------
 async def handle_update(session, update):
     update_type = update.get("update_type", "")
@@ -1378,16 +1747,17 @@ async def handle_update(session, update):
             return
 
         await send_message(session, target, MESSAGES["welcome"], keyboard_type="start",
-                           user_id=user_id if not chat_id else None)
+                            user_id=user_id if not chat_id else None)
         return
 
     if update_type == "message_created":
         message = update.get("message", {})
         body = message.get("body", {})
         text = body.get("text", "").strip()
+        attachments = body.get("attachments") or []
 
-        if not text:
-            log.warning("message_created: пустой текст")
+        if not text and not attachments:
+            log.warning("message_created: пустой текст и нет вложений")
             return
 
         recipient = message.get("recipient", {})
@@ -1406,13 +1776,13 @@ async def handle_update(session, update):
         db_id = to_db_id(target)
 
         try:
-            await handle_message(session, target, db_id, text, user_id=send_user_id)
+            await handle_message(session, target, db_id, text, user_id=send_user_id,
+                                 attachments=attachments)
         except Exception as e:
             log.error("Ошибка обработки сообщения: %s", e, exc_info=True)
         return
 
     log.info("Неизвестный тип события: %s", update_type)
-
 
 # ----------------- ОБРАБОТКА НЕПРОЧИТАННЫХ ПРИ ЗАПУСКЕ -----------------
 async def process_unread_on_startup(session, old_updates, bot_user_id):
@@ -1426,6 +1796,7 @@ async def process_unread_on_startup(session, old_updates, bot_user_id):
         log.info("Старых обновлений нет.")
         return
 
+    # Группируем по chat_id, берём последнее сообщение от пользователя из старых апдейтов
     chat_last_msg = {}  # chat_id -> (text, user_id_for_send)
 
     for update in old_updates:
@@ -1484,6 +1855,8 @@ async def process_unread_on_startup(session, old_updates, bot_user_id):
             if messages:
                 # Сообщения идут от новых к старым — первое самое свежее
                 last_msg = messages[0]
+                # Проверяем, от кого последнее сообщение
+                # В GET /messages ответе поле может называться "from" или "sender"
                 from_obj = last_msg.get("from") or last_msg.get("sender") or {}
                 from_user_id = from_obj.get("user_id")
 
@@ -1493,6 +1866,7 @@ async def process_unread_on_startup(session, old_updates, bot_user_id):
                     skipped += 1
                     continue
 
+        # Если не удалось получить историю или последнее сообщение от пользователя — обрабатываем
         log.info("Чат %s: последнее сообщение от пользователя — обрабатываю", target)
         db_id = to_db_id(target)
         try:
@@ -1505,14 +1879,12 @@ async def process_unread_on_startup(session, old_updates, bot_user_id):
 
     log.info("Обработано при запуске: %d, пропущено (бот уже ответил): %d", processed, skipped)
 
-
 # ----------------- ЗАПУСК -----------------
 async def main():
     init_db()
     log.info("=== MAX бот запускается ===")
     log.info("Токен: %s...%s", MAX_TOKEN[:8], MAX_TOKEN[-4:])
     log.info("Base URL: %s", BASE_URL)
-    log.info("ADMIN_IDS загружены: %s", ADMIN_IDS)
 
     bot_start_time = time.time()
     log.info("Время старта: %s", time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(bot_start_time)))
@@ -1554,6 +1926,7 @@ async def main():
         marker = None
         old_updates = []
 
+        # Делаем несколько запросов чтобы выкачать все накопленные апдейты
         for _ in range(10):
             data = await api_get_updates(session, marker)
             new_marker = data.get("marker")
@@ -1566,6 +1939,7 @@ async def main():
                 ts = update.get("timestamp")
                 if ts and ts < bot_start_time:
                     old_updates.append(update)
+                # Если есть свежие среди первой пачки — тоже сохраняем
             if len(updates) < 100:
                 break
             await asyncio.sleep(0.2)
@@ -1577,7 +1951,6 @@ async def main():
             log.info("Проверяю непрочитанные диалоги...")
             await process_unread_on_startup(session, old_updates, bot_user_id)
 
-        print("Бот запущен", flush=True)
         log.info("=== Polling запущен. Ожидание сообщений... ===")
 
         poll_count = 0
@@ -1610,7 +1983,6 @@ async def main():
             except Exception as e:
                 log.error("Ошибка polling: %s", e)
                 await asyncio.sleep(5)
-
 
 if __name__ == "__main__":
     asyncio.run(main())
