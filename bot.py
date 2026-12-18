@@ -542,30 +542,43 @@ async def api_send_message(session, chat_id, text, attachments=None, user_id=Non
             chunks.append(remaining[:split_pos])
             remaining = remaining[split_pos:].lstrip("\n")
 
+    async def _post_once(body, prms):
+        """Одна попытка POST /messages. Возвращает (status, resp_text)."""
+        async with session.post(url, params=prms, headers=headers, json=body) as resp:
+            return resp.status, await resp.text()
+
     for i, chunk in enumerate(chunks):
         body = {"text": chunk}
-        if attachments and i == len(chunks) - 1:
+        has_att = bool(attachments) and i == len(chunks) - 1
+        if has_att:
             body["attachments"] = attachments
         try:
-            async with session.post(url, params=params, headers=headers, json=body) as resp:
-                resp_text = await resp.text()
-                if resp.status != 200:
-                    log.error("POST /messages -> %s: %s", resp.status, resp_text)
-                    if not user_id and "chat_id" in params:
-                        log.info("Пробую отправить через user_id=%s", chat_id)
-                        params2 = {"user_id": chat_id}
-                        async with session.post(url, params=params2, headers=headers, json=body) as resp2:
-                            resp2_text = await resp2.text()
-                            if resp2.status != 200:
-                                log.error("POST /messages (user_id) -> %s: %s", resp2.status, resp2_text)
-                            else:
-                                log.debug("Отправлено через user_id")
-                else:
-                    log.debug("Сообщение отправлено, status=%s", resp.status)
+            status, resp_text = await _post_once(body, params)
+            # MAX обрабатывает вложение асинхронно — ждём готовности
+            if has_att and status != 200 and "attachment" in resp_text and "not" in resp_text:
+                for attempt in range(1, 6):
+                    delay = 2.0 * attempt
+                    log.info("Вложение ещё не готово, ждём %.1f c (попытка %d)", delay, attempt)
+                    await asyncio.sleep(delay)
+                    status, resp_text = await _post_once(body, params)
+                    if status == 200 or not ("attachment" in resp_text and "not" in resp_text):
+                        break
+            if status != 200:
+                log.error("POST /messages -> %s: %s", status, resp_text)
+                if not user_id and "chat_id" in params and not has_att:
+                    log.info("Пробую отправить через user_id=%s", chat_id)
+                    status, resp_text = await _post_once(body, {"user_id": chat_id})
+                    if status != 200:
+                        log.error("POST /messages (user_id) -> %s: %s", status, resp_text)
+                    else:
+                        log.debug("Отправлено через user_id")
+            else:
+                log.debug("Сообщение отправлено, status=%s", status)
         except Exception as e:
             log.error("Ошибка отправки: %s", e)
         if len(chunks) > 1:
             await asyncio.sleep(0.5)
+
 
 async def api_get_updates(session, marker=None):
     params = {"limit": 100, "timeout": 30}
@@ -620,14 +633,45 @@ async def api_delete_webhook(session):
         log.warning("delete_webhook: %s", e)
 
 async def api_upload_file(session, file_path, filename):
+    """Двухшаговая загрузка файла в MAX API.
+    Шаг 1: POST /uploads?type=file (без тела) -> {"url": ..., "token": ...}
+    Шаг 2: POST <url> с multipart-полем "data" -> подтверждение загрузки.
+    Возвращает dict с токеном вложения в поле "token"."""
     headers = {"Authorization": MAX_TOKEN}
+
+    # Шаг 1: получаем upload URL
+    async with session.post(f"{BASE_URL}/uploads?type=file", headers=headers) as resp:
+        meta = await resp.json()
+        log.info("Upload meta: %s", meta)
+    upload_url = meta.get("url") if isinstance(meta, dict) else None
+    if not upload_url:
+        raise Exception(f"Нет url в ответе /uploads: {meta}")
+
+    # Шаг 2: загружаем файл на выданный URL в поле "data"
     with open(file_path, "rb") as f:
-        data = aiohttp.FormData()
-        data.add_field("file", f, filename=filename)
-        async with session.post(f"{BASE_URL}/uploads?type=file", headers=headers, data=data) as resp:
-            result = await resp.json()
-            log.info("Upload result: %s", result)
-            return result
+        form = aiohttp.FormData()
+        form.add_field("data", f, filename=filename)
+        async with session.post(upload_url, data=form) as resp:
+            body_text = await resp.text()
+            log.info("Upload result (%s): %s", resp.status, body_text[:1000])
+            try:
+                result = await resp.json(content_type=None)
+            except Exception:
+                result = {}
+
+    token = None
+    if isinstance(result, dict):
+        token = result.get("token")
+        if not token and isinstance(result.get("file"), dict):
+            token = result["file"].get("token")
+    if not token and isinstance(meta, dict):
+        token = meta.get("token")
+    if not token:
+        raise Exception(f"Нет token в ответе загрузки: {result or body_text[:500]}")
+
+    out = dict(result) if isinstance(result, dict) else {}
+    out["token"] = token
+    return out
 
 # ----------------- ОТПРАВКА СООБЩЕНИЙ -----------------
 async def send_message(session, chat_id, message, keyboard_type=None, user_id=None):
@@ -1543,33 +1587,12 @@ async def export_to_max(session, chat_id, today_only=False, user_id=None,
 
     except Exception as e:
         log.error("Ошибка загрузки .xlsx: %s", e)
-        try:
-            out = io.StringIO()
-            writer = csv.DictWriter(out, fieldnames=list(rows[0].keys()))
-            writer.writeheader()
-            for r in rows:
-                writer.writerow(dict(r))
-            csv_text = out.getvalue()
-            out.close()
-            if len(csv_text) > 3900:
-                chunks = []
-                lines_csv = csv_text.split("\n")
-                current = ""
-                for line in lines_csv:
-                    if len(current) + len(line) + 1 > 3900:
-                        chunks.append(current)
-                        current = line + "\n"
-                    else:
-                        current += line + "\n"
-                if current:
-                    chunks.append(current)
-                for i, chunk in enumerate(chunks):
-                    header_part = f"📊 Выгрузка анкет (часть {i+1}/{len(chunks)}):\n\n"
-                    await send_message(session, chat_id, header_part + chunk, user_id=user_id)
-            else:
-                await send_message(session, chat_id, "📊 Выгрузка анкет (CSV):\n\n" + csv_text, user_id=user_id)
-        except Exception as e2:
-            await send_message(session, chat_id, f"Не удалось выгрузить данные: {e2}", user_id=user_id)
+        await send_message(
+            session, chat_id,
+            f"❌ Не удалось отправить файл Excel.\nОшибка: {e}",
+            user_id=user_id,
+        )
+
     finally:
         if os.path.exists(fname):
             os.remove(fname)
@@ -1963,6 +1986,9 @@ REPORT_FORM_ROWS = (
         "Можга", "БПОУ УР «Ижевский промышленно-экономический колледж» в г.Можга", "СПО",
         (
             "Филиал АПОУ УР Ижевский промышленно-экономический колледж в г.Можга",
+
+
+            
             "БПОУ УР «Ижевский промышленно-экономический колледж» в г. Можга",
         ),
     ),
