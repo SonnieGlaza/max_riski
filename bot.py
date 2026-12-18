@@ -2752,14 +2752,18 @@ async def main():
     log.info("Время старта: %s", time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(bot_start_time)))
 
     certs_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "full_certs.pem")
-    if not os.path.exists(certs_path):
-        log.error("Файл full_certs.pem не найден по пути: %s", certs_path)
-        log.info("Использую стандартный certifi...")
-        ssl_context = ssl.create_default_context(cafile=certifi.where())
+    # Доверяем и стандартным корням (certifi: Let's Encrypt и др.),
+    # и сертификатам Минцифры (положитель платформы MAX).
+    # MAX API (platform-api2.max.ru) — Минцифры, а CDN загрузки (fu.oneme.ru) — Let's Encrypt.
+    ssl_context = ssl.create_default_context(cafile=certifi.where())
+    if os.path.exists(certs_path):
+        try:
+            ssl_context.load_verify_locations(cafile=certs_path)
+            log.info("Дополнительно загружены сертификаты: %s", certs_path)
+        except Exception as cert_err:
+            log.warning("Не удалось загрузить full_certs.pem (%s): %s", certs_path, cert_err)
     else:
-        log.info("Загружаю сертификаты из файла: %s", certs_path)
-        ssl_context = ssl.create_default_context(cafile=certs_path)
-        log.info("Сертификаты загружены успешно")
+        log.warning("Файл full_certs.pem не найден по пути: %s", certs_path)
 
     connector = aiohttp.TCPConnector(ssl=ssl_context)
 
