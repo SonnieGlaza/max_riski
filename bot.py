@@ -1372,7 +1372,8 @@ def _is_city_export_command(text):
 def _city_export_help_text():
     cities = ", ".join(f"/{n}" for n in DISTRICTS_UNIVERSITIES)
     return ("📊 Выгрузка по городу\n\nОтправьте «/Ижевск» (или другой город) — файл "
-            "с анкетами этого города и колонкой «Какая работа проведена».\n\n"
+            "с анкетами этого города, колонкой «Отпуск по уходу за ребёнком» и "
+            "колонкой «Какая работа проведена».\n\n"
             "Можно указать период: «/Ижевск 01.10.2026-15.10.2026».\n\n"
             f"Города: {cities}.")
 
@@ -1444,7 +1445,8 @@ def generate_xlsx(today_only=False, city=None, date_from=None, date_to=None):
         "Согласие на обработку ПДн",
         "Статус занятости", "Целевой договор", "Опыт работы",
         "Оценка практик", "Мероприятия", "Резюме",
-        "Собеседование", "Особый статус", "Военный призыв", "Сумма баллов",
+        "Собеседование", "Особый статус", "Военный призыв",
+        "Отпуск по уходу за ребёнком", "Сумма баллов",
         "Реализуется индивидуальный план карьерного развития (ПКР) (да/нет)",
         "Получивший хотя бы один сервис из ПКР, (да/нет)",
         "Полностью получивший сервисы из ПКР, (да/нет)",
@@ -1480,17 +1482,18 @@ def generate_xlsx(today_only=False, city=None, date_from=None, date_to=None):
             for i, key in enumerate(score_keys, start=5):
                 val = scores.get(key)
                 ws2.cell(row=row_idx, column=i, value=val if val is not None else "")
-            total_cell = ws2.cell(row=row_idx, column=14, value=total)
+            ws2.cell(row=row_idx, column=14, value=r.get("maternity") or "")
+            total_cell = ws2.cell(row=row_idx, column=15, value=total)
             total_cell.font = bold_font
             total_cell.fill = total_fill
             person_services = services.get(r.get("user_id")) or {}
             for offset, skey in enumerate(DISTRICT_SERVICE_KEYS):
                 v = _yes_no_text(person_services.get(skey))
                 if v:
-                    ws2.cell(row=row_idx, column=15 + offset, value=v)
+                    ws2.cell(row=row_idx, column=16 + offset, value=v)
             history = actions.get(r.get("user_id")) or []
             if history:
-                ac = ws2.cell(row=row_idx, column=21, value="\n".join(history))
+                ac = ws2.cell(row=row_idx, column=22, value="\n".join(history))
                 ac.alignment = Alignment(vertical="top", wrap_text=True)
             row_idx += 1
         for col_idx in range(1, len(district_headers) + 1):
